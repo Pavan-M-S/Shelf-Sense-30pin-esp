@@ -16,7 +16,9 @@ Adaptation of the **ShelfSense** RFID-powered smart library guidance kiosk for a
 | MFRC522 RFID (SPI) | `RST=4, SS=5, SCK=18, MISO=19, MOSI=23` | Unchanged |
 | 16x2 I2C LCD | `SDA=21, SCL=22` | Unchanged |
 | Buzzer / Red LED / Green LED | `27 / 26 / 25` | Unchanged |
-| Dashboard `/api/status` | 4 switch objects, `4096 B` JSON reserve | All 12 switch objects + `"pullup"` field, `8192 B` reserve |
+| `switches_connection` | Hardcoded only in `shelf_mapping.h` | **Cloud-synced root Firestore collection** (`SW1..SW12`) + NVS `"switches"` cache + auto-seed |
+| Auto-sync schedule | Every 20s: Students + Books | **Alternate 20s cycles** (`1st: S+B+SW`, `2nd: S+B only`, `3rd: S+B+SW`, ...) |
+| Dashboard `/api/status` | 4 switch objects, `4096 B` JSON reserve | Runtime switch objects (`docId`, `pullup`, `active`) + `switchesCount`, `8192 B` reserve |
 | `refreshBookSwitchMappings()` | Stack buffers (`char[N][...]`) | Heap-allocated `std::vector<MappedSlot>` (safer on Core 0/1 stacks) |
 
 > **Why `GPIO 2` for `LED_STRIP_PIN`?** A standard 30-pin ESP32 exposes 25 GPIOs total. After reserving Serial (`GPIO 1, 3`), SPI RFID (`4, 5, 18, 19, 23`), I2C LCD (`21, 22`), Buzzer/LEDs (`25, 26, 27`), and all 12 limit switch pins (`12, 13, 14, 15, 16, 17, 32, 33, 34, 35, 36, 39`), **`GPIO 2` (`D2`)** is the only remaining broken-out output-capable GPIO. No unsafe flash pins (`GPIO 6–11`) or `GPIO 0` (`BOOT`) are used.
@@ -135,9 +137,18 @@ pio device monitor
 ## Key Features Preserved
 
 - **Dual-Core FreeRTOS Architecture:** Core 1 (Priority 3) drives RFID polling, LCD guidance, buzzer/LEDs, WS2812B strip, 12 debounced limit switches, LAN web dashboard, and Serial CLI. Core 0 (Priority 1, `12 KB` stack) runs background Firestore sync (`student_names`, `book_names`, `library_logs/records/{anonymous,successful,unsuccessful}`, `commands-log`) and 15s offline ROM log flushing.
-- **Offline-First NVS Storage:** Caches students (`students`), books (`books`), up to 20 offline transaction logs (`off_logs`), and provisioned Wi-Fi (`wifi_cred`).
+- **Offline-First NVS Storage:** Caches students (`students`), books (`books`), switches (`switches`), up to 20 offline transaction logs (`off_logs`), and provisioned Wi-Fi (`wifi_cred`).
+- **Cloud-Synced `switches_connection` Collection (Root Firestore Collection):**
+  - Each switch uses a unique Document ID (`SW1`..`SW12`), seeded automatically from `DEFAULT_LIMIT_SWITCHES[]` in `include/shelf_mapping.h` if Firestore is empty.
+  - **Document fields:** `id` (int), `pin` (int), `pullup` (`"INPUT_PULLUP"` or `"INPUT"`), `shelf` (int), `rack` (int), `slot` (int), `bookUID` (optional pinned Book UID string), `active` (bool), `wiring` (`"SERIES_AND_C_NO"`).
+  - **GPIO Safety Validator (`isSafeEsp32SwitchPin`):** Rejects unsafe/conflicting pins (`0`, `1`, `3`, `6–11`, SPI/I2C/LED/buzzer/strip pins, unexposed pads) and enforces `INPUT` (external `10kΩ` pull-up required) on input-only GPIOs `34, 35, 36, 39` even if Firestore specifies `"INPUT_PULLUP"`.
+  - **Auto-Sync Cadence (every 20s when idle):**
+    - **Boot sync:** `student_names` + `book_names` + `switches_connection` (all 3).
+    - **Cycle 1 (odd: 1st, 3rd, 5th…):** Students + Books + Switches (all 3).
+    - **Cycle 2 (even: 2nd, 4th, 6th…):** Students + Books only.
+  - **Audit Trail (`commands-log`):** `stateBefore` / `stateAfter` automatically include cached switch connections.
 - **Captive Portal (`ShelfSense-Setup`):** WPA2-protected AP at `http://192.168.4.1` launched after a 30s disconnect grace period or via `portal` / `clrwifi`.
-- **Local LAN Web Dashboard:** Available at `http://<ESP32-IP>:8080` and `http://shelfsense.local:8080` whenever connected to Wi-Fi (even without internet access), showing LCD mirror, RFID state, LED zone, all 12 limit switches, RAM/queue counters, and filterable logs.
+- **Local LAN Web Dashboard:** Available at `http://<ESP32-IP>:8080` and `http://shelfsense.local:8080` whenever connected to Wi-Fi (even without internet access), showing LCD mirror, RFID state, LED zone, runtime limit switches, `Students / Books / Switches` counts, RAM/queue counters, and filterable logs.
 
 ### Serial Monitor Commands (`115200` baud)
 
@@ -146,9 +157,10 @@ pio device monitor
 | Help | `com` |
 | Hardware & Cloud Tests | `testall`, `testled`, `testgreen`, `testred`, `teststrip`, `testbuzzer`, `testlcd`, `testserial`, `testrfid`, `testswitches`, `testinternet` |
 | System & Queues | `all`, `pending`, `pendinglogs`, `flushpending`, `logsync` |
-| Combined ROM / Sync | `rom`, `upt`, `clr`, `clrupt` |
+| Combined ROM / Sync (All 3) | `rom`, `upt`, `clr`, `clrupt` |
 | Students Only | `roms`, `upts`, `clrs`, `clrupts` |
 | Books Only | `romb`, `uptb`, `clrb`, `clruptb` |
+| Switches Only (`switches_connection`) | `romsw`, `uptsw`, `clrsw`, `clruptsw` *(aliases: `*switch`, `*switches`)* |
 | Wi-Fi & Portal | `wifi`, `portal`, `clrwifi` |
 
 ---
