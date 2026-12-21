@@ -53,28 +53,28 @@
  *   5V (VCC)   | External 5V / MB102  | No (Power)    | Brightness capped at 60/255 for MB102
  *   GND        | Common GND           | No (Fixed)    | Must share common GND with ESP32
  * 
- * 4b. BOOK PRESENCE LIMIT SWITCHES (24 Lever Switches = 12 Book Slots, Option 1 Parallel)
+ * 4b. BOOK PRESENCE LIMIT SWITCHES (24 Lever Switches = 12 Book Slots, Series / AND Logic)
  * -----------------------------------------------------------------------------------------
  *   IMPORTANT — SWITCH TERMINALS:
  *     Every lever micro limit switch MUST use the C (COM) and NO (Normally Open) terminals.
  *     DO NOT use the NC (Normally Closed) terminal!
- *   PARALLEL WIRING (Option 1: 2 switches per book slot -> 1 GPIO pin):
- *     Connect both switches' C (COM) terminals to GND, and tie both NO terminals together
- *     to the slot's ESP32 GPIO pin.
- *     Active-LOW logic (50ms debounce):
- *       - LOW  = Book PLACED  (either or both lever switches pressed -> shorted to GND)
- *       - HIGH = Book REMOVED (both lever switches released -> pulled up to 3.3V)
+ *   SERIES WIRING (2 switches chained in series per book slot -> 1 GPIO pin):
+ *     GND -> SW_A(C) -> SW_A(NO) -> SW_B(C) -> SW_B(NO) -> slot ESP32 GPIO pin
+ *     Active-LOW AND logic (50ms debounce):
+ *       - LOW  = Book PLACED          (BOTH lever switches pressed -> shorted to GND)
+ *       - HIGH = EMPTY / MISALIGNED   (0 or 1 switch pressed -> chain open, pulled to 3.3V)
+ *       * Note: Series guarantees both switches are pressed, but 0 and 1 pressed both read HIGH.
  *   Layout: Rack 1 = Bottom, Rack 2 = Top | Shelf 1 = Left Side, Shelf 2 = Right Side
  *   Switch #   | ESP32 GPIO | Pin Mode     | Physical Assignment     | Notes
  *  ------------+------------+--------------+-------------------------+----------------------
- *   Switch 1   | GPIO 13    | INPUT_PULLUP | Shelf 1, Rack 1, Slot 1 | 2 switches parallel
+ *   Switch 1   | GPIO 13    | INPUT_PULLUP | Shelf 1, Rack 1, Slot 1 | 2 switches in series
  *   Switch 2   | GPIO 12    | INPUT_PULLUP | Shelf 1, Rack 1, Slot 2 | MTDI: NO ext pull-up!
- *   Switch 3   | GPIO 14    | INPUT_PULLUP | Shelf 1, Rack 1, Slot 3 | 2 switches parallel
+ *   Switch 3   | GPIO 14    | INPUT_PULLUP | Shelf 1, Rack 1, Slot 3 | 2 switches in series
  *   Switch 4   | GPIO 15    | INPUT_PULLUP | Shelf 1, Rack 2, Slot 1 | MTDO boot log pin
  *   Switch 5   | GPIO 16    | INPUT_PULLUP | Shelf 1, Rack 2, Slot 2 | RX2 (unused UART2)
  *   Switch 6   | GPIO 17    | INPUT_PULLUP | Shelf 1, Rack 2, Slot 3 | TX2 (unused UART2)
- *   Switch 7   | GPIO 32    | INPUT_PULLUP | Shelf 2, Rack 1, Slot 1 | 2 switches parallel
- *   Switch 8   | GPIO 33    | INPUT_PULLUP | Shelf 2, Rack 1, Slot 2 | 2 switches parallel
+ *   Switch 7   | GPIO 32    | INPUT_PULLUP | Shelf 2, Rack 1, Slot 1 | 2 switches in series
+ *   Switch 8   | GPIO 33    | INPUT_PULLUP | Shelf 2, Rack 1, Slot 2 | 2 switches in series
  *   Switch 9   | GPIO 34    | INPUT        | Shelf 2, Rack 1, Slot 3 | Input-only: ext 10kΩ->3.3V
  *   Switch 10  | GPIO 35    | INPUT        | Shelf 2, Rack 2, Slot 1 | Input-only: ext 10kΩ->3.3V
  *   Switch 11  | GPIO 36    | INPUT        | Shelf 2, Rack 2, Slot 2 | VP Input-only: ext 10kΩ->3.3V
@@ -1782,7 +1782,7 @@ void printAllCommandsHelp() {
   Serial.println(F("    testlcd      : Test 16x2 I2C LCD bus ACK (0x27/0x3F) & backlight [NO LCD]."));
   Serial.println(F("    testserial   : Test USB Serial Monitor UART (115200 baud) [NO LCD]."));
   Serial.println(F("    testrfid     : Test RC522 RFID SPI reader & antenna registers [NO LCD]."));
-  Serial.println(F("    testswitches : Test 12 limit switch slots (24 parallel, active-LOW) [NO LCD]."));
+  Serial.println(F("    testswitches : Test 12 limit switch slots (24 series, active-LOW) [NO LCD]."));
   Serial.println(F("                   (Aliases: 'testswitch', 'switches')"));
   Serial.println(F("    testinternet : Test Wi-Fi, DNS, HTTPS TCP:443, NTP & Firebase [NO LCD]."));
   Serial.println(F("                   (Alias: 'testfirebase')"));
@@ -4289,13 +4289,13 @@ void refreshBookSwitchMappings() {
   }
 }
 
-// Initializes all 12 book-presence limit switch slots (24 lever switches wired 2-in-parallel per slot)
+// Initializes all 12 book-presence limit switch slots (24 lever switches wired 2-in-series per slot)
 // Called from setup() via runHardwareDiagnostics().
 //   - GPIOs 13, 12, 14, 15, 16, 17, 32, 33 -> pinMode(pin, INPUT_PULLUP)
 //   - GPIOs 34, 35, 36, 39 (input-only)    -> pinMode(pin, INPUT)
 //     NOTE: GPIOs 34, 35, 36, 39 have NO internal pull-up resistors and REQUIRE external
 //           10kΩ pull-up resistors connected from each GPIO pin to 3.3V!
-//   - Active-LOW logic: LOW = book placed (pressed), HIGH = book removed (open).
+//   - Active-LOW AND logic: LOW = BOTH switches pressed (book placed), HIGH = 0 or 1 pressed (open).
 void initLimitSwitches() {
   // Configure pin modes first (using internal pull-up where supported, INPUT for input-only pins)
   for (size_t i = 0; i < NUM_LIMIT_SWITCHES; i++) {
@@ -4319,14 +4319,14 @@ void initLimitSwitches() {
   }
   portEXIT_CRITICAL(&limitSwMux);
 
-  Serial.println(F("[BOOT]     Limit Switches initialized (12 slots = 24 parallel lever switches, active-LOW):"));
+  Serial.println(F("[BOOT]     Limit Switches initialized (12 slots = 24 series lever switches, active-LOW):"));
   Serial.println(F("           S1 (Left)  R1 (Bottom): SW#1=GPIO13, SW#2=GPIO12*, SW#3=GPIO14 (INPUT_PULLUP)"));
   Serial.println(F("           S1 (Left)  R2 (Top)   : SW#4=GPIO15, SW#5=GPIO16,  SW#6=GPIO17 (INPUT_PULLUP)"));
   Serial.println(F("           S2 (Right) R1 (Bottom): SW#7=GPIO32, SW#8=GPIO33 (INPUT_PULLUP), SW#9=GPIO34** (INPUT)"));
   Serial.println(F("           S2 (Right) R2 (Top)   : SW#10=GPIO35**, SW#11=GPIO36**, SW#12=GPIO39** (INPUT)"));
   Serial.println(F("           *  GPIO 12 (MTDI): internal INPUT_PULLUP only — DO NOT add external pull-up!"));
   Serial.println(F("           ** GPIOs 34, 35, 36, 39: input-only — require external 10kΩ pull-up to 3.3V."));
-  Serial.println(F("           Switch terminals: wire C (COM) -> GND, NO -> GPIO (DO NOT use NC!)."));
+  Serial.println(F("           Series wiring: GND -> SW_A(C/NO) -> SW_B(C/NO) -> GPIO (DO NOT use NC!)."));
   refreshBookSwitchMappings();
 }
 
@@ -4387,7 +4387,7 @@ void updateLimitSwitches() {
         Serial.print(bookUid);
         Serial.print(F("]"));
       }
-      Serial.println(reading ? F(" -> BOOK PLACED (PRESSED/LOW)") : F(" -> BOOK REMOVED (EMPTY/HIGH)"));
+      Serial.println(reading ? F(" -> BOOK PLACED (BOTH PRESSED/LOW)") : F(" -> EMPTY OR 1 PRESSED (OPEN/HIGH)"));
 
       char logMsg[128];
       snprintf(logMsg, sizeof(logMsg), "SW#%u(G%u S%uR%u#%u) %.64s -> %s",
@@ -4406,7 +4406,7 @@ void updateLimitSwitches() {
 // Tests all 12 book limit switch slots (8x INPUT_PULLUP + 4x INPUT w/ ext 10kΩ pull-up) WITHOUT touching LCD
 bool runLimitSwitchesTest(String& summaryOut) {
   Serial.println(F("---------------------------------------------------"));
-  Serial.println(F("[TEST-SWITCH] Checking 12 Book Limit Switch Slots (24 parallel, active-LOW, No LCD output)..."));
+  Serial.println(F("[TEST-SWITCH] Checking 12 Book Limit Switch Slots (24 series, active-LOW, No LCD output)..."));
 
   summaryOut = "[TEST-SWITCH] ";
   for (size_t i = 0; i < NUM_LIMIT_SWITCHES; i++) {
@@ -4457,7 +4457,7 @@ bool runLimitSwitchesTest(String& summaryOut) {
                   ")=" + String(isPresent ? "PRESENT" : "EMPTY") +
                   (mapped ? ("[" + String(bookTitle) + "]") : "");
   }
-  Serial.println(F("[TEST-SWITCH] Limit switch read check PASS (active-LOW, C+NO parallel, 50ms debounce)."));
+  Serial.println(F("[TEST-SWITCH] Limit switch read check PASS (active-LOW, C+NO series AND, 50ms debounce)."));
   Serial.println(F("---------------------------------------------------"));
   return true;
 }
@@ -7152,7 +7152,7 @@ void runHardwareDiagnostics() {
   clearLedStrip();
   logSuccess(F("WS2812B 60-LED strip startup sweep complete (strip cleared)"));
 
-  // 3c. Initialize Book-Presence Limit Switches (12 slots = 24 parallel lever switches,
+  // 3c. Initialize Book-Presence Limit Switches (12 slots = 24 series lever switches,
   //     8x INPUT_PULLUP + 4x INPUT with external 10kΩ pull-ups) & Map ROM Books
   initLimitSwitches();
 
@@ -7591,7 +7591,7 @@ void loop() {
   // Check for interactive Serial Monitor commands (e.g. typing "all", "rom", "upt", "clr", "clrupt")
   checkSerialCommands();
 
-  // Poll 12 debounced book-presence limit switch slots (24 parallel switches, active-LOW, non-blocking)
+  // Poll 12 debounced book-presence limit switch slots (24 series switches, active-LOW, non-blocking)
   updateLimitSwitches();
 
   // Periodic 30-second system clock & calendar broadcast to Serial Monitor

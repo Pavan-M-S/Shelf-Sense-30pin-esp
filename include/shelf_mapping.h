@@ -9,11 +9,12 @@
 //   - Shelf 1 = Left Side  | Shelf 2 = Right Side
 //   - Rack 1  = Bottom     | Rack 2  = Top (above Rack 1)
 //
-// 30-Pin ESP32 24-Switch Setup — Option 1 (2 switches in parallel per book = 12 book slots):
-//   - Wiring per switch: C (COM) -> GND, NO (Normally Open) -> slot GPIO (DO NOT use NC!)
-//   - Wiring per slot  : Wire the 2 lever switches in parallel between GND and 1 GPIO pin.
-//                        Either or both switches pressed -> LOW  (Book PLACED / PRESENT).
-//                        Both switches released          -> HIGH (Book REMOVED / EMPTY).
+// 30-Pin ESP32 24-Switch Setup — Series / AND Logic (2 switches in series per book = 12 book slots):
+//   - Terminals used   : C (COM) and NO (Normally Open) ONLY — DO NOT use NC!
+//   - Wiring per slot  : GND -> SW_A(C) -> SW_A(NO) -> SW_B(C) -> SW_B(NO) -> slot GPIO
+//                        BOTH switches pressed          -> LOW  (Book PLACED / PRESENT).
+//                        0 or 1 switch pressed (open)   -> HIGH (EMPTY / NOT FULLY PLACED).
+//                        (Note: series cannot distinguish 0 vs 1 pressed on a single digital pin.)
 //   - Internal Pull-Up : GPIOs 13, 12, 14, 15, 16, 17, 32, 33 use pinMode(pin, INPUT_PULLUP).
 //   - External Pull-Up : Input-only GPIOs 34, 35, 36, 39 have NO internal pull-up resistors
 //                        and use pinMode(pin, INPUT). Each REQUIRES an external 10kΩ pull-up
@@ -30,7 +31,7 @@
 // =========================================================================================
 
 // -----------------------------------------------------------------------------------------
-// 1. LIMIT SWITCH GPIO PINS & ELECTRICAL CONFIG (12 Book Slots / 24 Parallel Switches)
+// 1. LIMIT SWITCH GPIO PINS & ELECTRICAL CONFIG (12 Book Slots / 24 Series Switches)
 // -----------------------------------------------------------------------------------------
 // Internal INPUT_PULLUP GPIOs (8 slots)
 #define LIMIT_SW_1_PIN        13      // Switch 1  -> S1 (Left),  R1 (Bottom), Slot 1 (INPUT_PULLUP)
@@ -48,7 +49,7 @@
 #define LIMIT_SW_11_PIN       36      // Switch 11 -> S2 (Right), R2 (Top),    Slot 2 (INPUT + ext 10kΩ to 3.3V; VP)
 #define LIMIT_SW_12_PIN       39      // Switch 12 -> S2 (Right), R2 (Top),    Slot 3 (INPUT + ext 10kΩ to 3.3V; VN)
 
-#define LIMIT_SW_ACTIVE_STATE LOW     // Active-LOW: LOW = book placed (pressed to GND), HIGH = book removed
+#define LIMIT_SW_ACTIVE_STATE LOW     // Active-LOW (series): LOW = BOTH switches pressed (placed), HIGH = 0 or 1 pressed
 #define LIMIT_SW_DEBOUNCE_MS  50      // 50ms mechanical contact debounce window
 
 // -----------------------------------------------------------------------------------------
@@ -70,7 +71,7 @@ const ShelfZone shelfZones[] = {
 const size_t NUM_SHELF_ZONES = sizeof(shelfZones) / sizeof(shelfZones[0]);
 
 // -----------------------------------------------------------------------------------------
-// 3. LIMIT SWITCH SLOT TABLE (1 GPIO = 2 Parallel Lever Switches per Physical Book Slot)
+// 3. LIMIT SWITCH SLOT TABLE (1 GPIO = 2 Series Lever Switches per Physical Book Slot)
 // -----------------------------------------------------------------------------------------
 struct LimitSwitchSlot {
   uint8_t id;                   // Book slot / switch group number (1..12)
@@ -88,19 +89,19 @@ struct LimitSwitchSlot {
 };
 
 LimitSwitchSlot limitSwitches[] = {
-  // Shelf 1 (Left), Rack 1 (Bottom) — 3 book slots (6 parallel switches)
+  // Shelf 1 (Left), Rack 1 (Bottom) — 3 book slots (6 series switches)
   {  1, LIMIT_SW_1_PIN,  true,  1, 1, 1, "", "", false, false, false, 0 }, // GPIO 13 (INPUT_PULLUP)
   {  2, LIMIT_SW_2_PIN,  true,  1, 1, 2, "", "", false, false, false, 0 }, // GPIO 12 (INPUT_PULLUP; no ext pull-up!)
   {  3, LIMIT_SW_3_PIN,  true,  1, 1, 3, "", "", false, false, false, 0 }, // GPIO 14 (INPUT_PULLUP)
-  // Shelf 1 (Left), Rack 2 (Top) — 3 book slots (6 parallel switches)
+  // Shelf 1 (Left), Rack 2 (Top) — 3 book slots (6 series switches)
   {  4, LIMIT_SW_4_PIN,  true,  1, 2, 1, "", "", false, false, false, 0 }, // GPIO 15 (INPUT_PULLUP)
   {  5, LIMIT_SW_5_PIN,  true,  1, 2, 2, "", "", false, false, false, 0 }, // GPIO 16 (INPUT_PULLUP)
   {  6, LIMIT_SW_6_PIN,  true,  1, 2, 3, "", "", false, false, false, 0 }, // GPIO 17 (INPUT_PULLUP)
-  // Shelf 2 (Right), Rack 1 (Bottom) — 3 book slots (6 parallel switches)
+  // Shelf 2 (Right), Rack 1 (Bottom) — 3 book slots (6 series switches)
   {  7, LIMIT_SW_7_PIN,  true,  2, 1, 1, "", "", false, false, false, 0 }, // GPIO 32 (INPUT_PULLUP)
   {  8, LIMIT_SW_8_PIN,  true,  2, 1, 2, "", "", false, false, false, 0 }, // GPIO 33 (INPUT_PULLUP)
   {  9, LIMIT_SW_9_PIN,  false, 2, 1, 3, "", "", false, false, false, 0 }, // GPIO 34 (INPUT + ext 10kΩ to 3.3V)
-  // Shelf 2 (Right), Rack 2 (Top) — 3 book slots (6 parallel switches)
+  // Shelf 2 (Right), Rack 2 (Top) — 3 book slots (6 series switches)
   { 10, LIMIT_SW_10_PIN, false, 2, 2, 1, "", "", false, false, false, 0 }, // GPIO 35 (INPUT + ext 10kΩ to 3.3V)
   { 11, LIMIT_SW_11_PIN, false, 2, 2, 2, "", "", false, false, false, 0 }, // GPIO 36 (INPUT + ext 10kΩ to 3.3V)
   { 12, LIMIT_SW_12_PIN, false, 2, 2, 3, "", "", false, false, false, 0 }  // GPIO 39 (INPUT + ext 10kΩ to 3.3V)
