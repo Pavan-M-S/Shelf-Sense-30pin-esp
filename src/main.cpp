@@ -494,57 +494,22 @@ void addDashboardLog(const char* category, const char* tag, const char* message)
   portEXIT_CRITICAL(&dashLogMux);
 }
 
-// Log general informational messages
-void logInfo(const __FlashStringHelper* message) {
-  Serial.print(F("[INFO]     "));
-  Serial.println(message);
-  String s(message);
-  addDashboardLog("SYSTEM", "INFO", s.c_str());
+static void logWithLevel(const char* prefix, const char* cat, const char* tag, const char* msg) {
+  Serial.print(prefix); Serial.println(msg);
+  addDashboardLog(cat, tag, msg);
 }
-void logInfo(const char* message) {
-  Serial.print(F("[INFO]     "));
-  Serial.println(message);
-  addDashboardLog("SYSTEM", "INFO", message);
+static void logWithLevel(const char* prefix, const char* cat, const char* tag, const __FlashStringHelper* msg) {
+  String s(msg);
+  logWithLevel(prefix, cat, tag, s.c_str());
 }
-
-// Log success events
-void logSuccess(const __FlashStringHelper* message) {
-  Serial.print(F("[SUCCESS]  "));
-  Serial.println(message);
-  String s(message);
-  addDashboardLog("SYSTEM", "SUCCESS", s.c_str());
-}
-void logSuccess(const char* message) {
-  Serial.print(F("[SUCCESS]  "));
-  Serial.println(message);
-  addDashboardLog("SYSTEM", "SUCCESS", message);
-}
-
-// Log warning messages
-void logWarn(const __FlashStringHelper* message) {
-  Serial.print(F("[WARN]     "));
-  Serial.println(message);
-  String s(message);
-  addDashboardLog("SYSTEM", "WARN", s.c_str());
-}
-void logWarn(const char* message) {
-  Serial.print(F("[WARN]     "));
-  Serial.println(message);
-  addDashboardLog("SYSTEM", "WARN", message);
-}
-
-// Log error events
-void logError(const __FlashStringHelper* message) {
-  Serial.print(F("[ERROR]    "));
-  Serial.println(message);
-  String s(message);
-  addDashboardLog("ERROR", "ERROR", s.c_str());
-}
-void logError(const char* message) {
-  Serial.print(F("[ERROR]    "));
-  Serial.println(message);
-  addDashboardLog("ERROR", "ERROR", message);
-}
+void logInfo(const __FlashStringHelper* m)    { logWithLevel("[INFO]     ", "SYSTEM", "INFO", m); }
+void logInfo(const char* m)                   { logWithLevel("[INFO]     ", "SYSTEM", "INFO", m); }
+void logSuccess(const __FlashStringHelper* m) { logWithLevel("[SUCCESS]  ", "SYSTEM", "SUCCESS", m); }
+void logSuccess(const char* m)                { logWithLevel("[SUCCESS]  ", "SYSTEM", "SUCCESS", m); }
+void logWarn(const __FlashStringHelper* m)    { logWithLevel("[WARN]     ", "SYSTEM", "WARN", m); }
+void logWarn(const char* m)                   { logWithLevel("[WARN]     ", "SYSTEM", "WARN", m); }
+void logError(const __FlashStringHelper* m)   { logWithLevel("[ERROR]    ", "ERROR", "ERROR", m); }
+void logError(const char* m)                  { logWithLevel("[ERROR]    ", "ERROR", "ERROR", m); }
 
 // Log state machine transitions
 void logStateTransition(SystemState fromState, SystemState toState) {
@@ -1040,6 +1005,33 @@ void flushOfflineLogsFromROM() {
   Serial.println(F("---------------------------------------------------"));
 }
 
+static void buildCommandLogJson(const CommandLogItem* item, FirebaseJson& out) {
+  out.set("fields/command/stringValue", item->command);
+  out.set("fields/timestamp/stringValue", item->timestamp);
+  out.set("fields/docId/stringValue", item->docId);
+  out.set("fields/stateBefore/stringValue", item->stateBefore);
+  out.set("fields/actionSummary/stringValue", item->actionSummary);
+  out.set("fields/serialOutput/stringValue", item->serialOutput);
+  out.set("fields/stateAfter/stringValue", item->stateAfter);
+  out.set("fields/executionStatus/stringValue", item->executionStatus);
+  out.set("fields/systemMode/stringValue", item->systemMode);
+  out.set("fields/freeHeapBefore/integerValue", String(item->freeHeapBefore));
+  out.set("fields/freeHeapAfter/integerValue", String(item->freeHeapAfter));
+}
+
+static void bufferPendingCommandLog(CommandLogItem* item, const char* context) {
+  bool buffered = false;
+  if (pendingCmdMutex != NULL) xSemaphoreTake(pendingCmdMutex, portMAX_DELAY);
+  if (pendingCommandLogs.size() < 10) { pendingCommandLogs.push_back(item); buffered = true; }
+  if (pendingCmdMutex != NULL) xSemaphoreGive(pendingCmdMutex);
+  if (buffered) {
+    Serial.printf("[COMMANDS-LOG] %s. Buffered '%s' for retry upon reconnect.\n", context, item->command.c_str());
+  } else {
+    Serial.println(F("[COMMANDS-LOG] WARN: Pending buffer full. Dropping command log."));
+    delete item;
+  }
+}
+
 // FreeRTOS Background Task running on Core 0 to handle Wi-Fi, Firestore sync & 20s roster polling
 void firestoreSyncTask(void* pvParameters) {
   Serial.println(F("[FIREBASE] Background Firestore sync worker task started on Core 0"));
@@ -1177,7 +1169,6 @@ void firestoreSyncTask(void* pvParameters) {
 
       // Manual On-Demand Cloud Sync Trigger (Triggered via Serial command "upt", "upts", "uptb", "uptsw")
       if (triggerSyncStudents || triggerSyncBooks || triggerSyncSwitches) {
-        bool syncAll = triggerSyncStudents && triggerSyncBooks && triggerSyncSwitches;
         bool doStudents = triggerSyncStudents;
         bool doBooks = triggerSyncBooks;
         bool doSwitches = triggerSyncSwitches;
@@ -1189,17 +1180,7 @@ void firestoreSyncTask(void* pvParameters) {
         sharedLastRosterCheckMs = lastRosterCheckTime;
         nextSyncMarkIdx = 0;
         Serial.println(F("---------------------------------------------------"));
-        if (syncAll) {
-          Serial.println(F("[MANUAL-SYNC] On-demand sync ('upt'): students, books & switches initiated..."));
-        } else if (doStudents && !doBooks && !doSwitches) {
-          Serial.println(F("[MANUAL-SYNC] On-demand sync ('upts'): students roster initiated..."));
-        } else if (doBooks && !doStudents && !doSwitches) {
-          Serial.println(F("[MANUAL-SYNC] On-demand sync ('uptb'): book catalog initiated..."));
-        } else if (doSwitches && !doStudents && !doBooks) {
-          Serial.println(F("[MANUAL-SYNC] On-demand sync ('uptsw'): switches_connection initiated..."));
-        } else {
-          Serial.println(F("[MANUAL-SYNC] On-demand sync initiated for requested collections..."));
-        }
+        Serial.printf("[MANUAL-SYNC] On-demand sync (S=%d B=%d SW=%d) initiated...\n", doStudents, doBooks, doSwitches);
         flushOfflineLogsFromROM();
         bool sDiff = false;
         if (doStudents) {
@@ -1228,7 +1209,6 @@ void firestoreSyncTask(void* pvParameters) {
 
       // Clean Reset & Sync Trigger (Triggered via Serial command "clrupt", "clrupts", "clruptb", "clruptsw")
       if (triggerCleanSyncStudents || triggerCleanSyncBooks || triggerCleanSyncSwitches) {
-        bool cleanAll = triggerCleanSyncStudents && triggerCleanSyncBooks && triggerCleanSyncSwitches;
         bool doStudents = triggerCleanSyncStudents;
         bool doBooks = triggerCleanSyncBooks;
         bool doSwitches = triggerCleanSyncSwitches;
@@ -1240,17 +1220,7 @@ void firestoreSyncTask(void* pvParameters) {
         sharedLastRosterCheckMs = lastRosterCheckTime;
         nextSyncMarkIdx = 0;
         Serial.println(F("---------------------------------------------------"));
-        if (cleanAll) {
-          Serial.println(F("[CLRUPT]    Downloading fresh students, books & switches from Firestore..."));
-        } else if (doStudents && !doBooks && !doSwitches) {
-          Serial.println(F("[CLRUPTS]   Downloading fresh student roster from Firestore..."));
-        } else if (doBooks && !doStudents && !doSwitches) {
-          Serial.println(F("[CLRUPTB]   Downloading fresh book catalog from Firestore..."));
-        } else if (doSwitches && !doStudents && !doBooks) {
-          Serial.println(F("[CLRUPTSW]  Downloading fresh switches_connection from Firestore..."));
-        } else {
-          Serial.println(F("[CLRUPT]    Downloading fresh requested collections from Firestore..."));
-        }
+        Serial.printf("[CLRUPT]    Downloading fresh collections (S=%d B=%d SW=%d) from Firestore...\n", doStudents, doBooks, doSwitches);
         bool unusedDiff = false;
         bool sOk = true;
         if (doStudents) {
@@ -1425,76 +1395,24 @@ void firestoreSyncTask(void* pvParameters) {
     if (xQueueReceive(commandLogQueue, &cmdEvent, 0) == pdTRUE && cmdEvent != nullptr) {
       if (WiFi.status() == WL_CONNECTED && Firebase.ready()) {
         FirebaseJson cmdContent;
-        cmdContent.set("fields/command/stringValue", cmdEvent->command);
-        cmdContent.set("fields/timestamp/stringValue", cmdEvent->timestamp);
-        cmdContent.set("fields/docId/stringValue", cmdEvent->docId);
-        cmdContent.set("fields/stateBefore/stringValue", cmdEvent->stateBefore);
-        cmdContent.set("fields/actionSummary/stringValue", cmdEvent->actionSummary);
-        cmdContent.set("fields/serialOutput/stringValue", cmdEvent->serialOutput);
-        cmdContent.set("fields/stateAfter/stringValue", cmdEvent->stateAfter);
-        cmdContent.set("fields/executionStatus/stringValue", cmdEvent->executionStatus);
-        cmdContent.set("fields/systemMode/stringValue", cmdEvent->systemMode);
-        cmdContent.set("fields/freeHeapBefore/integerValue", String(cmdEvent->freeHeapBefore));
-        cmdContent.set("fields/freeHeapAfter/integerValue", String(cmdEvent->freeHeapAfter));
-
-        Serial.println(F("---------------------------------------------------"));
-        Serial.print(F("[COMMANDS-LOG] Target Collection: '"));
-        Serial.print(FIRESTORE_COMMANDS_COLLECTION);
-        Serial.print(F("' | Custom Doc ID (Time formatted): '"));
-        Serial.print(cmdEvent->docId);
-        Serial.println(F("'"));
-        Serial.print(F("[COMMANDS-LOG] Command: '"));
-        Serial.print(cmdEvent->command);
-        Serial.print(F("' | Status: "));
-        Serial.println(cmdEvent->executionStatus);
-
+        buildCommandLogJson(cmdEvent, cmdContent);
+        Serial.printf("[COMMANDS-LOG] Upload '%s' (%s) -> '%s' [%s]\n",
+                      cmdEvent->command.c_str(), cmdEvent->executionStatus.c_str(),
+                      FIRESTORE_COMMANDS_COLLECTION, cmdEvent->docId.c_str());
         bool cmdOk = Firebase.Firestore.createDocument(&fbdo, FIREBASE_PROJECT_ID, "", FIRESTORE_COMMANDS_COLLECTION, cmdEvent->docId.c_str(), cmdContent.raw(), "");
         int cmdHttpCode = fbdo.httpCode();
         if (cmdOk && cmdHttpCode == 200) {
-          Serial.print(F("[COMMANDS-LOG] Document sync SUCCESS! HTTP Code: "));
-          Serial.println(cmdHttpCode);
+          Serial.printf("[COMMANDS-LOG] Sync SUCCESS! HTTP %d\n", cmdHttpCode);
           delete cmdEvent;
           vTaskDelay(pdMS_TO_TICKS(150));
         } else {
-          Serial.print(F("[COMMANDS-LOG] Document sync FAILED! HTTP Code: "));
-          Serial.print(cmdHttpCode);
-          Serial.print(F(" | Reason: "));
-          Serial.println(fbdo.errorReason());
+          Serial.printf("[COMMANDS-LOG] Sync FAILED! HTTP %d | %s\n", cmdHttpCode, fbdo.errorReason().c_str());
           fbdo.clear();
-          bool buffered = false;
-          if (pendingCmdMutex != NULL) xSemaphoreTake(pendingCmdMutex, portMAX_DELAY);
-          if (pendingCommandLogs.size() < 10) {
-            pendingCommandLogs.push_back(cmdEvent);
-            buffered = true;
-          }
-          if (pendingCmdMutex != NULL) xSemaphoreGive(pendingCmdMutex);
-          if (buffered) {
-            Serial.print(F("[COMMANDS-LOG] Stored '"));
-            Serial.print(cmdEvent->command);
-            Serial.println(F("' log in memory for background retry upon reconnect."));
-          } else {
-            Serial.println(F("[COMMANDS-LOG] WARN: Pending buffer full. Dropping command log."));
-            delete cmdEvent;
-          }
+          bufferPendingCommandLog(cmdEvent, "Upload failed");
           vTaskDelay(pdMS_TO_TICKS(1000));
         }
-        Serial.println(F("---------------------------------------------------"));
       } else {
-        bool buffered = false;
-        if (pendingCmdMutex != NULL) xSemaphoreTake(pendingCmdMutex, portMAX_DELAY);
-        if (pendingCommandLogs.size() < 10) {
-          pendingCommandLogs.push_back(cmdEvent);
-          buffered = true;
-        }
-        if (pendingCmdMutex != NULL) xSemaphoreGive(pendingCmdMutex);
-        if (buffered) {
-          Serial.print(F("[COMMANDS-LOG] Network link offline. Buffered '"));
-          Serial.print(cmdEvent->command);
-          Serial.println(F("' log in memory for background retry upon reconnect."));
-        } else {
-          Serial.println(F("[COMMANDS-LOG] WARN: Pending buffer full. Dropping command log."));
-          delete cmdEvent;
-        }
+        bufferPendingCommandLog(cmdEvent, "Network link offline");
       }
     }
 
@@ -1510,35 +1428,16 @@ void firestoreSyncTask(void* pvParameters) {
     }
     if (pendingItem != nullptr) {
       FirebaseJson cmdContent;
-      cmdContent.set("fields/command/stringValue", pendingItem->command);
-      cmdContent.set("fields/timestamp/stringValue", pendingItem->timestamp);
-      cmdContent.set("fields/docId/stringValue", pendingItem->docId);
-      cmdContent.set("fields/stateBefore/stringValue", pendingItem->stateBefore);
-      cmdContent.set("fields/actionSummary/stringValue", pendingItem->actionSummary);
-      cmdContent.set("fields/serialOutput/stringValue", pendingItem->serialOutput);
-      cmdContent.set("fields/stateAfter/stringValue", pendingItem->stateAfter);
-      cmdContent.set("fields/executionStatus/stringValue", pendingItem->executionStatus);
-      cmdContent.set("fields/systemMode/stringValue", pendingItem->systemMode);
-      cmdContent.set("fields/freeHeapBefore/integerValue", String(pendingItem->freeHeapBefore));
-      cmdContent.set("fields/freeHeapAfter/integerValue", String(pendingItem->freeHeapAfter));
-
-      Serial.print(F("[COMMANDS-LOG] Uploading buffered command log (Doc ID: '"));
-      Serial.print(pendingItem->docId);
-      Serial.println(F("')..."));
-
+      buildCommandLogJson(pendingItem, cmdContent);
+      Serial.printf("[COMMANDS-LOG] Uploading buffered '%s'...\n", pendingItem->docId.c_str());
       bool pOk = Firebase.Firestore.createDocument(&fbdo, FIREBASE_PROJECT_ID, "", FIRESTORE_COMMANDS_COLLECTION, pendingItem->docId.c_str(), cmdContent.raw(), "");
       int pCode = fbdo.httpCode();
       if (pOk && pCode == 200) {
-        Serial.print(F("[COMMANDS-LOG] Buffered sync SUCCESS! Doc ID: '"));
-        Serial.print(pendingItem->docId);
-        Serial.println(F("'"));
+        Serial.printf("[COMMANDS-LOG] Buffered sync SUCCESS! Doc ID: '%s'\n", pendingItem->docId.c_str());
         delete pendingItem;
         vTaskDelay(pdMS_TO_TICKS(150));
       } else {
-        Serial.print(F("[COMMANDS-LOG] Buffered sync FAILED! HTTP: "));
-        Serial.print(pCode);
-        Serial.print(F(" | Reason: "));
-        Serial.println(fbdo.errorReason());
+        Serial.printf("[COMMANDS-LOG] Buffered sync FAILED! HTTP %d | %s\n", pCode, fbdo.errorReason().c_str());
         fbdo.clear();
         if (pendingCmdMutex != NULL) xSemaphoreTake(pendingCmdMutex, portMAX_DELAY);
         pendingCommandLogs.insert(pendingCommandLogs.begin(), pendingItem);
@@ -1842,81 +1741,35 @@ void restoreLcdAfterTest() {
   }
 }
 
-// Prints a complete list of all Serial CLI commands and their descriptions (Serial only; no LCD)
 void printAllCommandsHelp() {
-  Serial.println();
-  Serial.println(F("================================================================================"));
-  Serial.println(F("                SHELFSENSE INTERACTIVE SERIAL COMMANDS ('com')                  "));
-  Serial.println(F("================================================================================"));
-  Serial.println(F("  HELP & DISCOVERY:"));
-  Serial.println(F("    com          : List all available Serial CLI commands and describe each one."));
-  Serial.println();
-  Serial.println(F("  HARDWARE & CONNECTIVITY TESTS:"));
-  Serial.println(F("    testall      : Test ALL devices & links (Green/Red LEDs, Buzzer, LED Strip,"));
-  Serial.println(F("                   LCD I2C, RC522 RFID, Serial UART, Limit Switches, NVS, Wi-Fi)."));
-  Serial.println(F("    testled      : Test both indicator LEDs (Green GPIO25 & Red GPIO26) [LCD ON]."));
-  Serial.println(F("    testgreen    : Test Green indicator LED (GPIO25) only [LCD ON]."));
-  Serial.println(F("                   (Aliases: 'testled green', 'test led green')"));
-  Serial.println(F("    testred      : Test Red indicator LED (GPIO26) only [LCD ON]."));
-  Serial.println(F("                   (Aliases: 'testled red', 'test led red')"));
-  Serial.println(F("    teststrip    : Test 60-LED WS2812B strip colors & 4 shelf zones [LCD ON]."));
-  Serial.println(F("    testbuzzer   : Test Active Buzzer (GPIO27) audio pulses [LCD ON]."));
-  Serial.println(F("    testlcd      : Test 16x2 I2C LCD bus ACK (0x27/0x3F) & backlight [NO LCD]."));
-  Serial.println(F("    testserial   : Test USB Serial Monitor UART (115200 baud) [NO LCD]."));
-  Serial.println(F("    testrfid     : Test RC522 RFID SPI reader & antenna registers [NO LCD]."));
-  Serial.println(F("    testswitches : Test 12 limit switch slots (24 series, active-LOW) [NO LCD]."));
-  Serial.println(F("                   (Aliases: 'testswitch', 'switches')"));
-  Serial.println(F("    testinternet : Test Wi-Fi, DNS, HTTPS TCP:443, NTP & Firebase [NO LCD]."));
-  Serial.println(F("                   (Alias: 'testfirebase')"));
-  Serial.println();
-  Serial.println(F("  SYSTEM, TASK MANAGER & PENDING QUEUES:"));
-  Serial.println(F("    all          : ESP32 Task Manager (Core 0/1 tasks, heap RAM, stack, ROM)."));
-  Serial.println(F("    pending      : Show all pending background tasks, sync flags, queues & timers [NO LCD]."));
-  Serial.println(F("                   (Aliases: 'pendingtasks', 'tasks')"));
-  Serial.println(F("    pendinglogs  : Inspect all pending offline ROM logs & RAM upload queues [NO LCD]."));
-  Serial.println(F("                   (Aliases: 'offlogs', 'queues')"));
-  Serial.println(F("    flushpending : Immediately drain offline ROM logs, command queue & cloud sync [NO LCD]."));
-  Serial.println(F("                   (Aliases: 'flush', 'runpending')"));
-  Serial.println(F("    logsync      : Manually sync & upload pending logs to Firebase right now [NO LCD]."));
-  Serial.println(F("                   (Alias: 'synclogs')"));
-  Serial.println();
-  Serial.println(F("  COMBINED ROM & CLOUD SYNC (STUDENTS + BOOKS + SWITCHES):"));
-  Serial.println(F("    rom          : Inspect all NVS ROM data (students, books, switches, logs, RAM)."));
-  Serial.println(F("    upt          : Trigger immediate Firestore sync for students, books, switches & logs."));
-  Serial.println(F("    clr          : Clear all NVS ROM data (students, books, switches, logs) & enter REST mode."));
-  Serial.println(F("    clrupt       : Clear all NVS ROM and pull fresh students, books & switches from Firestore."));
-  Serial.println();
-  Serial.println(F("  STUDENTS ONLY:"));
-  Serial.println(F("    roms         : Inspect cached student roster in NVS ROM ('students')."));
-  Serial.println(F("    upts         : Trigger immediate Firestore sync of 'student_names'."));
-  Serial.println(F("    clrs         : Clear student roster from NVS ROM (keeps books, switches & logs)."));
-  Serial.println(F("    clrupts      : Clear student ROM and pull fresh roster from Firestore."));
-  Serial.println();
-  Serial.println(F("  BOOKS ONLY:"));
-  Serial.println(F("    romb         : Inspect cached book catalog in NVS ROM ('books')."));
-  Serial.println(F("    uptb         : Trigger immediate Firestore sync of 'book_names'."));
-  Serial.println(F("    clrb         : Clear book catalog from NVS ROM (keeps students, switches & logs)."));
-  Serial.println(F("    clruptb      : Clear book ROM and pull fresh catalog from Firestore."));
-  Serial.println();
-  Serial.println(F("  SWITCHES ONLY ('switches_connection' — auto-syncs every 2nd cycle: 1st/3rd/5th...):"));
-  Serial.println(F("    romsw        : Inspect cached switch connections in NVS ROM ('switches')."));
-  Serial.println(F("                   (Aliases: 'romswitch', 'romswitches')"));
-  Serial.println(F("    uptsw        : Trigger immediate Firestore sync of 'switches_connection'."));
-  Serial.println(F("                   (Aliases: 'uptswitch', 'uptswitches')"));
-  Serial.println(F("    clrsw        : Clear switch config from NVS ROM (keeps students, books & logs)."));
-  Serial.println(F("                   (Aliases: 'clrswitch', 'clrswitches')"));
-  Serial.println(F("    clruptsw     : Clear switch ROM and pull fresh 'switches_connection' from Firestore."));
-  Serial.println(F("                   (Aliases: 'clruptswitch', 'clruptswitches')"));
-  Serial.println();
-  Serial.println(F("  WI-FI & CAPTIVE PORTAL:"));
-  Serial.println(F("    wifi         : Inspect Wi-Fi connection, IP, RSSI & saved NVS credentials."));
-  Serial.println(F("    portal       : Manually launch Captive Portal ('ShelfSense-Setup')."));
-  Serial.println(F("    clrwifi      : Clear saved Wi-Fi credentials from ROM & launch Captive Portal."));
-  Serial.println(F("--------------------------------------------------------------------------------"));
-  Serial.println(F("  Note: Only buzzer, LED, and strip tests display on LCD. All commands are"));
-  Serial.println(F("        logged to Serial Monitor and synced to Firestore 'commands-log'."));
-  Serial.println(F("================================================================================"));
-  Serial.println();
+  Serial.println(F(
+    "\n================================================================================\n"
+    "                SHELFSENSE INTERACTIVE SERIAL COMMANDS ('com')                  \n"
+    "================================================================================\n"
+    "  HELP: com (list all CLI commands)\n"
+    "  TESTS:\n"
+    "    testall      : Test ALL devices (LEDs, Buzzer, Strip, LCD, RFID, Serial, Switches, NVS, Wi-Fi)\n"
+    "    testled      : Green(G25) & Red(G26) LEDs [LCD] | testgreen / testred (aliases: testled green/red)\n"
+    "    teststrip    : 60-LED WS2812B colors & 4 zones [LCD] | testbuzzer : Buzzer(G27) [LCD]\n"
+    "    testlcd      : I2C LCD ACK & backlight [NO LCD]   | testserial : USB UART 115200 [NO LCD]\n"
+    "    testrfid     : RC522 SPI & antenna [NO LCD]       | testswitches: 12 limit switch slots (24 series, active-LOW) [NO LCD]\n"
+    "    testinternet : Wi-Fi, DNS, HTTPS, NTP & Firebase [NO LCD] (alias: testfirebase)\n"
+    "  SYSTEM & QUEUES:\n"
+    "    all          : ESP32 Task Manager (Core 0/1 tasks, heap RAM, stack, ROM)\n"
+    "    pending      : Pending tasks, sync flags & timers (aliases: pendingtasks, tasks) [NO LCD]\n"
+    "    pendinglogs  : Offline ROM logs & RAM queues (aliases: offlogs, queues) [NO LCD]\n"
+    "    flushpending : Drain logs, queue & sync (aliases: flush, runpending) [NO LCD]\n"
+    "    logsync      : Upload pending logs to Firebase now (alias: synclogs) [NO LCD]\n"
+    "  ROM & CLOUD SYNC (COMBINED: STUDENTS + BOOKS + SWITCHES):\n"
+    "    rom | upt | clr | clrupt  (inspect | sync | clear+REST | clear+fresh sync)\n"
+    "  PER-COLLECTION (same 4 actions):\n"
+    "    Students : roms | upts | clrs | clrupts\n"
+    "    Books    : romb | uptb | clrb | clruptb\n"
+    "    Switches : romsw | uptsw | clrsw | clruptsw  (aliases: *switch / *switches; auto-syncs 1st/3rd/5th...)\n"
+    "  WI-FI & PORTAL: wifi (status) | portal (launch AP) | clrwifi (reset creds + AP)\n"
+    "  Note: Only LED/buzzer/strip tests use LCD. Commands log to Serial & Firestore 'commands-log'.\n"
+    "================================================================================\n"
+  ));
 }
 
 // Tests Green LED (GPIO 25) with LCD indicator feedback
@@ -2433,618 +2286,29 @@ void redirectToCaptivePortal() {
 
   Serial.println(F("[PORTAL]   -> Serving instant 200 OK portal launcher (navigating to /wifi)"));
 
-  const char redirectBody[] PROGMEM = R"rawliteral(<!DOCTYPE html>
-<html lang='en'><head>
-<meta charset='utf-8'>
-<meta http-equiv='refresh' content='1;url=http://192.168.4.1/wifi'>
-<meta name='viewport' content='width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no'>
-<title>ShelfSense Wi-Fi Setup</title>
-<style>
-* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-body {
-  background: radial-gradient(circle at 50% 0%, #1e1b4b 0%, #0f172a 60%, #020617 100%);
-  color: #f8fafc;
-  font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  min-height: 100vh;
-  margin: 0;
-  padding: 16px;
-  text-align: center;
-}
-.c {
-  background: rgba(15, 23, 42, 0.85);
-  backdrop-filter: blur(20px);
-  -webkit-backdrop-filter: blur(20px);
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  padding: 30px 22px;
-  border-radius: 24px;
-  max-width: 380px;
-  width: 100%;
-  box-shadow: 0 20px 45px -10px rgba(0, 0, 0, 0.75), 0 0 28px -5px rgba(99, 102, 241, 0.35);
-  animation: pop 0.4s ease-out;
-}
-@keyframes pop {
-  from { opacity: 0; transform: translateY(14px) scale(0.97); }
-  to { opacity: 1; transform: translateY(0) scale(1); }
-}
-@keyframes pulseGlow {
-  0%, 100% { box-shadow: 0 0 16px rgba(99,102,241,0.3); transform: scale(1); }
-  50% { box-shadow: 0 0 30px rgba(6,182,212,0.6); transform: scale(1.05); }
-}
-.i {
-  width: 58px;
-  height: 58px;
-  margin: 0 auto 14px;
-  border-radius: 50%;
-  background: linear-gradient(135deg, rgba(99, 102, 241, 0.25), rgba(6, 182, 212, 0.25));
-  border: 1px solid rgba(129, 140, 248, 0.5);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  animation: pulseGlow 2.6s infinite ease-in-out;
-}
-h2 {
-  margin: 0 0 4px;
-  color: #ffffff;
-  font-size: 1.35rem;
-  font-weight: 800;
-  letter-spacing: -0.5px;
-}
-.sub {
-  color: #94a3b8;
-  font-size: 0.85rem;
-  margin: 0 0 10px;
-}
-.badge {
-  display: inline-block;
-  padding: 3px 12px;
-  background: rgba(99, 102, 241, 0.2);
-  border: 1px solid rgba(99, 102, 241, 0.4);
-  border-radius: 20px;
-  color: #a5b4fc;
-  font-size: 0.72rem;
-  font-weight: 700;
-  letter-spacing: 0.8px;
-  text-transform: uppercase;
-  margin-bottom: 16px;
-}
-p {
-  margin: 0 0 20px;
-  color: #cbd5e1;
-  font-size: 0.9rem;
-  line-height: 1.45;
-}
-a.btn {
-  display: inline-block;
-  width: 100%;
-  padding: 13px;
-  background: linear-gradient(135deg, #6366f1 0%, #4f46e5 50%, #06b6d4 100%);
-  color: #ffffff;
-  text-decoration: none;
-  border-radius: 14px;
-  font-weight: 700;
-  font-size: 0.95rem;
-  box-shadow: 0 10px 25px -5px rgba(99, 102, 241, 0.5);
-  transition: all 0.25s ease;
-}
-a.btn:hover {
-  filter: brightness(1.08);
-  transform: translateY(-1px);
-}
-</style>
-<script>setTimeout(function(){window.location.replace('http://192.168.4.1/wifi');},150);</script>
-</head>
-<body>
-<div class='c'>
-  <div class='i'>
-    <svg width='30' height='30' viewBox='0 0 24 24' fill='none' stroke='#818cf8' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'>
-      <path d='M5 12.55a11 11 0 0 1 14.08 0'></path>
-      <path d='M1.42 9a16 16 0 0 1 21.16 0'></path>
-      <path d='M8.53 16.11a6 6 0 0 1 6.95 0'></path>
-      <line x1='12' y1='20' x2='12.01' y2='20'></line>
-    </svg>
-  </div>
-  <h2>ShelfSense</h2>
-  <div class='sub'>Smart Library Setup</div>
-  <div class='badge'>2.4 GHz Networks Only</div>
-  <p>Connecting to Wi-Fi Setup Portal...</p>
-  <a class='btn' href='http://192.168.4.1/wifi'>Open Wi-Fi Settings</a>
-</div>
-</body></html>)rawliteral";
+  const char redirectBody[] PROGMEM = R"rawliteral(<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'><meta http-equiv='refresh' content='1;url=http://192.168.4.1/wifi'><meta name='viewport' content='width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no'><title>ShelfSense Wi-Fi Setup</title>
+<style>*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}body{background:radial-gradient(circle at 50% 0%,#1e1b4b 0%,#0f172a 60%,#020617 100%);color:#f8fafc;font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;display:flex;justify-content:center;align-items:center;min-height:100vh;margin:0;padding:16px;text-align:center}.c{background:rgba(15,23,42,0.85);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);border:1px solid rgba(255,255,255,0.12);padding:30px 22px;border-radius:24px;max-width:380px;width:100%;box-shadow:0 20px 45px -10px rgba(0,0,0,0.75),0 0 28px -5px rgba(99,102,241,0.35);animation:pop 0.4s ease-out}@keyframes pop{from{opacity:0;transform:translateY(14px) scale(0.97)}to{opacity:1;transform:translateY(0) scale(1)}}@keyframes pulseGlow{0%,100%{box-shadow:0 0 16px rgba(99,102,241,0.3);transform:scale(1)}50%{box-shadow:0 0 30px rgba(6,182,212,0.6);transform:scale(1.05)}}.i{width:58px;height:58px;margin:0 auto 14px;border-radius:50%;background:linear-gradient(135deg,rgba(99,102,241,0.25),rgba(6,182,212,0.25));border:1px solid rgba(129,140,248,0.5);display:flex;align-items:center;justify-content:center;animation:pulseGlow 2.6s infinite ease-in-out}h2{margin:0 0 4px;color:#ffffff;font-size:1.35rem;font-weight:800;letter-spacing:-0.5px}.sub{color:#94a3b8;font-size:0.85rem;margin:0 0 10px}.badge{display:inline-block;padding:3px 12px;background:rgba(99,102,241,0.2);border:1px solid rgba(99,102,241,0.4);border-radius:20px;color:#a5b4fc;font-size:0.72rem;font-weight:700;letter-spacing:0.8px;text-transform:uppercase;margin-bottom:16px}p{margin:0 0 20px;color:#cbd5e1;font-size:0.9rem;line-height:1.45}a.btn{display:inline-block;width:100%;padding:13px;background:linear-gradient(135deg,#6366f1 0%,#4f46e5 50%,#06b6d4 100%);color:#ffffff;text-decoration:none;border-radius:14px;font-weight:700;font-size:0.95rem;box-shadow:0 10px 25px -5px rgba(99,102,241,0.5);transition:all 0.25s ease}a.btn:hover{filter:brightness(1.08);transform:translateY(-1px)}</style>
+<script>
+setTimeout(function(){window.location.replace('http://192.168.4.1/wifi');},150);
+</script>
+</head><body><div class='c'><div class='i'><svg width='30' height='30' viewBox='0 0 24 24' fill='none' stroke='#818cf8' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'><path d='M5 12.55a11 11 0 0 1 14.08 0'></path><path d='M1.42 9a16 16 0 0 1 21.16 0'></path><path d='M8.53 16.11a6 6 0 0 1 6.95 0'></path><line x1='12' y1='20' x2='12.01' y2='20'></line></svg></div><h2>ShelfSense</h2><div class='sub'>Smart Library Setup</div><div class='badge'>2.4 GHz Networks Only</div><p>Connecting to Wi-Fi Setup Portal...</p><a class='btn' href='http://192.168.4.1/wifi'>Open Wi-Fi Settings</a></div></body></html>)rawliteral";
 
   wm.server->send(200, F("text/html"), redirectBody);
 }
 
 // Aesthetic, high-performance styling and interactive script injected into Captive Portal <head>
-const char PORTAL_STYLE_AND_SCRIPT[] PROGMEM = R"rawliteral(
-<style>
-@keyframes pulseGlow {
-  0%, 100% { box-shadow: 0 0 16px rgba(99,102,241,0.3); transform: scale(1); }
-  50% { box-shadow: 0 0 32px rgba(6,182,212,0.65); transform: scale(1.05); }
-}
-@keyframes floatOrb {
-  0% { transform: translate(0, 0) scale(1); }
-  100% { transform: translate(25px, 20px) scale(1.12); }
-}
-@keyframes cardAppear {
-  from { opacity: 0; transform: translateY(16px); }
-  to { opacity: 1; transform: translateY(0); }
-}
-@keyframes spin {
-  to { transform: rotate(360deg); }
-}
-
-* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-
-body {
-  background: radial-gradient(circle at 50% 0%, #1e1b4b 0%, #0f172a 55%, #020617 100%) !important;
-  color: #f8fafc !important;
-  font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif !important;
-  margin: 0 !important;
-  padding: 16px 12px 40px !important;
-  min-height: 100vh !important;
-  display: flex !important;
-  justify-content: center !important;
-  align-items: flex-start !important;
-}
-
-body::before, body::after {
-  content: '';
-  position: fixed;
-  width: 260px;
-  height: 260px;
-  border-radius: 50%;
-  filter: blur(80px);
-  z-index: -1;
-  opacity: 0.3;
-  pointer-events: none;
-  animation: floatOrb 10s infinite alternate ease-in-out;
-}
-body::before { background: #6366f1; top: -30px; left: -30px; }
-body::after { background: #06b6d4; bottom: -30px; right: -30px; animation-delay: -5s; }
-
-.wrap {
-  width: 100% !important;
-  max-width: 420px !important;
-  background: rgba(15, 23, 42, 0.85) !important;
-  backdrop-filter: blur(20px) !important;
-  -webkit-backdrop-filter: blur(20px) !important;
-  border: 1px solid rgba(255, 255, 255, 0.12) !important;
-  box-shadow: 0 20px 45px -10px rgba(0, 0, 0, 0.75), 0 0 28px -5px rgba(99, 102, 241, 0.35) !important;
-  border-radius: 24px !important;
-  padding: 24px 18px !important;
-  animation: cardAppear 0.4s cubic-bezier(0.16, 1, 0.3, 1) !important;
-  text-align: left !important;
-  margin: 0 auto !important;
-}
-
-h1 {
-  display: none !important;
-}
-
-.portal-hero {
-  text-align: center !important;
-  margin-bottom: 20px !important;
-  padding-bottom: 16px !important;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08) !important;
-}
-
-.portal-icon {
-  width: 56px;
-  height: 56px;
-  margin: 0 auto 12px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: linear-gradient(135deg, rgba(99, 102, 241, 0.25), rgba(6, 182, 212, 0.25));
-  border: 1px solid rgba(129, 140, 248, 0.5);
-  border-radius: 50%;
-  animation: pulseGlow 2.8s infinite ease-in-out;
-}
-
-.portal-title {
-  font-size: 1.45rem;
-  font-weight: 800;
-  letter-spacing: -0.5px;
-  background: linear-gradient(135deg, #ffffff 40%, #a5b4fc 100%);
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
-  margin: 0 0 2px;
-}
-
-.portal-sub {
-  color: #94a3b8;
-  font-size: 0.86rem;
-  font-weight: 500;
-  margin: 0 0 10px;
-}
-
-.portal-badge {
-  display: inline-block;
-  padding: 3px 12px;
-  background: rgba(99, 102, 241, 0.2);
-  border: 1px solid rgba(99, 102, 241, 0.4);
-  border-radius: 20px;
-  color: #a5b4fc;
-  font-size: 0.72rem;
-  font-weight: 700;
-  letter-spacing: 0.8px;
-  text-transform: uppercase;
-}
-
-.portal-desc {
-  color: #cbd5e1;
-  font-size: 0.84rem;
-  margin: 10px 0 0;
-  line-height: 1.4;
-}
-
-/* Wi-Fi Scanned Network Cards */
-.wrap > div:not(.portal-hero):not(.portal-footer) {
-  background: rgba(30, 41, 59, 0.55) !important;
-  border: 1px solid rgba(255, 255, 255, 0.08) !important;
-  border-radius: 14px !important;
-  margin: 8px 0 !important;
-  padding: 12px 14px !important;
-  display: flex !important;
-  align-items: center !important;
-  justify-content: space-between !important;
-  transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1) !important;
-  cursor: pointer !important;
-  user-select: none !important;
-  -webkit-user-select: none !important;
-}
-
-.wrap > div:not(.portal-hero):not(.portal-footer):hover,
-.wrap > div:not(.portal-hero):not(.portal-footer):active,
-.wrap > div:not(.portal-hero):not(.portal-footer).selected-net {
-  background: rgba(99, 102, 241, 0.22) !important;
-  border-color: #818cf8 !important;
-  transform: translateY(-2px) !important;
-  box-shadow: 0 6px 18px rgba(99, 102, 241, 0.25) !important;
-}
-
-.wrap > div:not(.portal-hero):not(.portal-footer) > a {
-  color: #f8fafc !important;
-  font-size: 0.94rem !important;
-  font-weight: 600 !important;
-  text-decoration: none !important;
-  flex: 1 !important;
-  overflow: hidden !important;
-  text-overflow: ellipsis !important;
-  white-space: nowrap !important;
-  padding-right: 10px !important;
-}
-
-/* Signal Badges */
-.q {
-  font-size: 0.74rem !important;
-  font-weight: 700 !important;
-  color: #38bdf8 !important;
-  background: rgba(56, 189, 248, 0.14) !important;
-  border: 1px solid rgba(56, 189, 248, 0.3) !important;
-  padding: 3px 8px !important;
-  border-radius: 8px !important;
-  display: inline-block !important;
-  float: none !important;
-  min-width: 44px !important;
-  text-align: center !important;
-  white-space: nowrap !important;
-}
-
-.sig-strong {
-  color: #34d399 !important;
-  background: rgba(16, 185, 129, 0.16) !important;
-  border-color: rgba(52, 211, 153, 0.35) !important;
-}
-
-.sig-med {
-  color: #38bdf8 !important;
-  background: rgba(56, 189, 248, 0.16) !important;
-  border-color: rgba(56, 189, 248, 0.35) !important;
-}
-
-.sig-weak {
-  color: #f87171 !important;
-  background: rgba(239, 68, 68, 0.16) !important;
-  border-color: rgba(248, 113, 113, 0.35) !important;
-}
-
-form {
-  margin-top: 18px !important;
-  padding-top: 14px !important;
-  border-top: 1px solid rgba(255, 255, 255, 0.1) !important;
-}
-
-label {
-  display: block !important;
-  color: #94a3b8 !important;
-  font-size: 0.76rem !important;
-  font-weight: 700 !important;
-  text-transform: uppercase !important;
-  letter-spacing: 0.8px !important;
-  margin: 12px 0 4px !important;
-}
-
-input[type='text'], input[type='password'], input#s, input#p {
-  width: 100% !important;
-  background: rgba(2, 6, 23, 0.7) !important;
-  border: 1px solid rgba(255, 255, 255, 0.16) !important;
-  border-radius: 12px !important;
-  color: #ffffff !important;
-  font-size: 16px !important;
-  padding: 12px 14px !important;
-  margin: 4px 0 6px !important;
-  outline: none !important;
-  transition: all 0.25s ease !important;
-}
-
-input[type='text']:focus, input[type='password']:focus, input#s:focus, input#p:focus {
-  border-color: #6366f1 !important;
-  box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.28) !important;
-  background: rgba(2, 6, 23, 0.9) !important;
-}
-
-input[type='checkbox']#showpass {
-  width: 18px !important;
-  height: 18px !important;
-  margin: 0 8px 0 0 !important;
-  vertical-align: middle !important;
-  accent-color: #6366f1 !important;
-  cursor: pointer !important;
-}
-
-label[for='showpass'] {
-  display: inline-flex !important;
-  align-items: center !important;
-  color: #cbd5e1 !important;
-  font-size: 0.86rem !important;
-  font-weight: 500 !important;
-  text-transform: none !important;
-  letter-spacing: normal !important;
-  cursor: pointer !important;
-  margin: 8px 0 4px !important;
-  padding: 4px 0 !important;
-  user-select: none !important;
-  -webkit-user-select: none !important;
-}
-
-button[type='submit'], input[type='submit'] {
-  width: 100% !important;
-  margin-top: 16px !important;
-  padding: 14px !important;
-  background: linear-gradient(135deg, #6366f1 0%, #4f46e5 50%, #06b6d4 100%) !important;
-  color: #ffffff !important;
-  border: none !important;
-  border-radius: 14px !important;
-  font-size: 0.98rem !important;
-  font-weight: 700 !important;
-  letter-spacing: 0.5px !important;
-  cursor: pointer !important;
-  box-shadow: 0 10px 25px -5px rgba(99, 102, 241, 0.5) !important;
-  transition: all 0.25s ease !important;
-}
-
-button[type='submit']:hover, input[type='submit']:hover {
-  transform: translateY(-2px) !important;
-  box-shadow: 0 14px 28px -4px rgba(99, 102, 241, 0.65) !important;
-  filter: brightness(1.06) !important;
-}
-
-button[type='submit']:active, input[type='submit']:active {
-  transform: translateY(1px) !important;
-}
-
-button[type='submit']:disabled, input[type='submit']:disabled {
-  opacity: 0.6 !important;
-  cursor: not-allowed !important;
-  transform: none !important;
-}
-
-/* Secondary Button Refresh */
-a[href*='wifi?refresh'] {
-  display: flex !important;
-  align-items: center !important;
-  justify-content: center !important;
-  gap: 8px !important;
-  padding: 12px 16px !important;
-  margin-top: 14px !important;
-  background: rgba(255, 255, 255, 0.06) !important;
-  border: 1px solid rgba(255, 255, 255, 0.14) !important;
-  border-radius: 12px !important;
-  color: #cbd5e1 !important;
-  font-size: 0.85rem !important;
-  font-weight: 600 !important;
-  text-decoration: none !important;
-  transition: all 0.2s ease !important;
-}
-
-a[href*='wifi?refresh']:hover {
-  background: rgba(255, 255, 255, 0.12) !important;
-  color: #ffffff !important;
-  border-color: rgba(255, 255, 255, 0.3) !important;
-  text-decoration: none !important;
-}
-
-/* Inline Validation Error & Connecting Feedback Banners */
-.err-banner {
-  display: none;
-  background: rgba(239, 68, 68, 0.16);
-  border: 1px solid rgba(248, 113, 113, 0.45);
-  border-radius: 12px;
-  padding: 10px 12px;
-  margin-top: 12px;
-  text-align: center;
-  font-size: 0.84rem;
-  font-weight: 600;
-  color: #fecaca;
-  animation: cardAppear 0.25s ease-out;
-}
-
-.connecting-banner {
-  display: none;
-  background: rgba(99, 102, 241, 0.18);
-  border: 1px solid rgba(129, 140, 248, 0.4);
-  border-radius: 12px;
-  padding: 14px;
-  margin-top: 14px;
-  text-align: center;
-  font-size: 0.88rem;
-  font-weight: 600;
-  color: #e0e7ff;
-  box-shadow: 0 4px 15px rgba(0, 0, 0, 0.3);
-  animation: cardAppear 0.3s ease-out;
-}
-
-.spinner {
-  display: inline-block;
-  width: 18px;
-  height: 18px;
-  border: 2.5px solid rgba(255, 255, 255, 0.25);
-  border-top-color: #38bdf8;
-  border-radius: 50%;
-  animation: spin 0.75s linear infinite;
-  vertical-align: middle;
-  margin-right: 8px;
-}
-
-.portal-footer {
-  margin-top: 18px;
-  padding-top: 12px;
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
-  text-align: center;
-  color: #64748b;
-  font-size: 0.76rem;
-  line-height: 1.45;
-}
-
-.portal-footer code {
-  color: #94a3b8;
-  background: rgba(255, 255, 255, 0.06);
-  padding: 2px 6px;
-  border-radius: 6px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 0.75rem;
-}
-</style>
+const char PORTAL_STYLE_AND_SCRIPT[] PROGMEM = R"rawliteral(<style>@keyframes pulseGlow{0%,100%{box-shadow:0 0 16px rgba(99,102,241,0.3);transform:scale(1)}50%{box-shadow:0 0 32px rgba(6,182,212,0.65);transform:scale(1.05)}}@keyframes floatOrb{0%{transform:translate(0,0) scale(1)}100%{transform:translate(25px,20px) scale(1.12)}}@keyframes cardAppear{from{opacity:0;transform:translateY(16px)}to{opacity:1;transform:translateY(0)}}@keyframes spin{to{transform:rotate(360deg)}}*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}body{background:radial-gradient(circle at 50% 0%,#1e1b4b 0%,#0f172a 55%,#020617 100%) !important;color:#f8fafc !important;font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif !important;margin:0 !important;padding:16px 12px 40px !important;min-height:100vh !important;display:flex !important;justify-content:center !important;align-items:flex-start !important}body::before,body::after{content:'';position:fixed;width:260px;height:260px;border-radius:50%;filter:blur(80px);z-index:-1;opacity:0.3;pointer-events:none;animation:floatOrb 10s infinite alternate ease-in-out}body::before{background:#6366f1;top:-30px;left:-30px}body::after{background:#06b6d4;bottom:-30px;right:-30px;animation-delay:-5s}.wrap{width:100% !important;max-width:420px !important;background:rgba(15,23,42,0.85) !important;backdrop-filter:blur(20px) !important;-webkit-backdrop-filter:blur(20px) !important;border:1px solid rgba(255,255,255,0.12) !important;box-shadow:0 20px 45px -10px rgba(0,0,0,0.75),0 0 28px -5px rgba(99,102,241,0.35) !important;border-radius:24px !important;padding:24px 18px !important;animation:cardAppear 0.4s cubic-bezier(0.16,1,0.3,1) !important;text-align:left !important;margin:0 auto !important}h1{display:none !important}.portal-hero{text-align:center !important;margin-bottom:20px !important;padding-bottom:16px !important;border-bottom:1px solid rgba(255,255,255,0.08) !important}.portal-icon{width:56px;height:56px;margin:0 auto 12px;display:flex;align-items:center;justify-content:center;background:linear-gradient(135deg,rgba(99,102,241,0.25),rgba(6,182,212,0.25));border:1px solid rgba(129,140,248,0.5);border-radius:50%;animation:pulseGlow 2.8s infinite ease-in-out}.portal-title{font-size:1.45rem;font-weight:800;letter-spacing:-0.5px;background:linear-gradient(135deg,#ffffff 40%,#a5b4fc 100%);-webkit-background-clip:text;-webkit-text-fill-color:transparent;margin:0 0 2px}.portal-sub{color:#94a3b8;font-size:0.86rem;font-weight:500;margin:0 0 10px}.portal-badge{display:inline-block;padding:3px 12px;background:rgba(99,102,241,0.2);border:1px solid rgba(99,102,241,0.4);border-radius:20px;color:#a5b4fc;font-size:0.72rem;font-weight:700;letter-spacing:0.8px;text-transform:uppercase}.portal-desc{color:#cbd5e1;font-size:0.84rem;margin:10px 0 0;line-height:1.4}.wrap>div:not(.portal-hero):not(.portal-footer){background:rgba(30,41,59,0.55) !important;border:1px solid rgba(255,255,255,0.08) !important;border-radius:14px !important;margin:8px 0 !important;padding:12px 14px !important;display:flex !important;align-items:center !important;justify-content:space-between !important;transition:all 0.2s cubic-bezier(0.4,0,0.2,1) !important;cursor:pointer !important;user-select:none !important;-webkit-user-select:none !important}.wrap>div:not(.portal-hero):not(.portal-footer):hover,.wrap>div:not(.portal-hero):not(.portal-footer):active,.wrap>div:not(.portal-hero):not(.portal-footer).selected-net{background:rgba(99,102,241,0.22) !important;border-color:#818cf8 !important;transform:translateY(-2px) !important;box-shadow:0 6px 18px rgba(99,102,241,0.25) !important}.wrap>div:not(.portal-hero):not(.portal-footer)>a{color:#f8fafc !important;font-size:0.94rem !important;font-weight:600 !important;text-decoration:none !important;flex:1 !important;overflow:hidden !important;text-overflow:ellipsis !important;white-space:nowrap !important;padding-right:10px !important}.q{font-size:0.74rem !important;font-weight:700 !important;color:#38bdf8 !important;background:rgba(56,189,248,0.14) !important;border:1px solid rgba(56,189,248,0.3) !important;padding:3px 8px !important;border-radius:8px !important;display:inline-block !important;float:none !important;min-width:44px !important;text-align:center !important;white-space:nowrap !important}.sig-strong{color:#34d399 !important;background:rgba(16,185,129,0.16) !important;border-color:rgba(52,211,153,0.35) !important}.sig-med{color:#38bdf8 !important;background:rgba(56,189,248,0.16) !important;border-color:rgba(56,189,248,0.35) !important}.sig-weak{color:#f87171 !important;background:rgba(239,68,68,0.16) !important;border-color:rgba(248,113,113,0.35) !important}form{margin-top:18px !important;padding-top:14px !important;border-top:1px solid rgba(255,255,255,0.1) !important}label{display:block !important;color:#94a3b8 !important;font-size:0.76rem !important;font-weight:700 !important;text-transform:uppercase !important;letter-spacing:0.8px !important;margin:12px 0 4px !important}input[type='text'],input[type='password'],input#s,input#p{width:100% !important;background:rgba(2,6,23,0.7) !important;border:1px solid rgba(255,255,255,0.16) !important;border-radius:12px !important;color:#ffffff !important;font-size:16px !important;padding:12px 14px !important;margin:4px 0 6px !important;outline:none !important;transition:all 0.25s ease !important}input[type='text']:focus,input[type='password']:focus,input#s:focus,input#p:focus{border-color:#6366f1 !important;box-shadow:0 0 0 3px rgba(99,102,241,0.28) !important;background:rgba(2,6,23,0.9) !important}input[type='checkbox']#showpass{width:18px !important;height:18px !important;margin:0 8px 0 0 !important;vertical-align:middle !important;accent-color:#6366f1 !important;cursor:pointer !important}label[for='showpass']{display:inline-flex !important;align-items:center !important;color:#cbd5e1 !important;font-size:0.86rem !important;font-weight:500 !important;text-transform:none !important;letter-spacing:normal !important;cursor:pointer !important;margin:8px 0 4px !important;padding:4px 0 !important;user-select:none !important;-webkit-user-select:none !important}button[type='submit'],input[type='submit']{width:100% !important;margin-top:16px !important;padding:14px !important;background:linear-gradient(135deg,#6366f1 0%,#4f46e5 50%,#06b6d4 100%) !important;color:#ffffff !important;border:none !important;border-radius:14px !important;font-size:0.98rem !important;font-weight:700 !important;letter-spacing:0.5px !important;cursor:pointer !important;box-shadow:0 10px 25px -5px rgba(99,102,241,0.5) !important;transition:all 0.25s ease !important}button[type='submit']:hover,input[type='submit']:hover{transform:translateY(-2px) !important;box-shadow:0 14px 28px -4px rgba(99,102,241,0.65) !important;filter:brightness(1.06) !important}button[type='submit']:active,input[type='submit']:active{transform:translateY(1px) !important}button[type='submit']:disabled,input[type='submit']:disabled{opacity:0.6 !important;cursor:not-allowed !important;transform:none !important}a[href*='wifi?refresh']{display:flex !important;align-items:center !important;justify-content:center !important;gap:8px !important;padding:12px 16px !important;margin-top:14px !important;background:rgba(255,255,255,0.06) !important;border:1px solid rgba(255,255,255,0.14) !important;border-radius:12px !important;color:#cbd5e1 !important;font-size:0.85rem !important;font-weight:600 !important;text-decoration:none !important;transition:all 0.2s ease !important}a[href*='wifi?refresh']:hover{background:rgba(255,255,255,0.12) !important;color:#ffffff !important;border-color:rgba(255,255,255,0.3) !important;text-decoration:none !important}.err-banner{display:none;background:rgba(239,68,68,0.16);border:1px solid rgba(248,113,113,0.45);border-radius:12px;padding:10px 12px;margin-top:12px;text-align:center;font-size:0.84rem;font-weight:600;color:#fecaca;animation:cardAppear 0.25s ease-out}.connecting-banner{display:none;background:rgba(99,102,241,0.18);border:1px solid rgba(129,140,248,0.4);border-radius:12px;padding:14px;margin-top:14px;text-align:center;font-size:0.88rem;font-weight:600;color:#e0e7ff;box-shadow:0 4px 15px rgba(0,0,0,0.3);animation:cardAppear 0.3s ease-out}.spinner{display:inline-block;width:18px;height:18px;border:2.5px solid rgba(255,255,255,0.25);border-top-color:#38bdf8;border-radius:50%;animation:spin 0.75s linear infinite;vertical-align:middle;margin-right:8px}.portal-footer{margin-top:18px;padding-top:12px;border-top:1px solid rgba(255,255,255,0.08);text-align:center;color:#64748b;font-size:0.76rem;line-height:1.45}.portal-footer code{color:#94a3b8;background:rgba(255,255,255,0.06);padding:2px 6px;border-radius:6px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:0.75rem}</style>
 <script>
-window.addEventListener('DOMContentLoaded', function() {
-  var wrap = document.querySelector('.wrap');
-  if (!wrap) return;
-
-  // Insert branded ShelfSense Smart Library header with 2.4 GHz badge
-  var hero = document.createElement('div');
-  hero.className = 'portal-hero';
-  hero.innerHTML = 
-    "<div class='portal-icon'>" +
-    "<svg width='30' height='30' viewBox='0 0 24 24' fill='none' stroke='#818cf8' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'>" +
-    "<path d='M5 12.55a11 11 0 0 1 14.08 0'></path>" +
-    "<path d='M1.42 9a16 16 0 0 1 21.16 0'></path>" +
-    "<path d='M8.53 16.11a6 6 0 0 1 6.95 0'></path>" +
-    "<line x1='12' y1='20' x2='12.01' y2='20'></line>" +
-    "</svg></div>" +
-    "<div class='portal-title'>ShelfSense</div>" +
-    "<div class='portal-sub'>Smart Library Management</div>" +
-    "<div style='margin-bottom:12px;'><span class='portal-badge'>2.4 GHz Networks Only</span></div>" +
-    "<p class='portal-desc'>Select your library Wi-Fi network below or enter credentials manually.</p>";
-  wrap.insertBefore(hero, wrap.firstChild);
-
-  // Format .q signal percentage badges into color-coded tiers
-  wrap.querySelectorAll('.q').forEach(function(el) {
-    var val = parseInt(el.textContent, 10);
-    if (!isNaN(val)) {
-      if (val >= 65) el.classList.add('sig-strong');
-      else if (val >= 40) el.classList.add('sig-med');
-      else el.classList.add('sig-weak');
-    }
-  });
-
-  // Enhance refresh link with SVG icon
-  var refLink = wrap.querySelector("a[href*='wifi?refresh']");
-  if (refLink) {
-    refLink.innerHTML = "<svg width='15' height='15' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'><path d='M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67'/></svg> Rescan Wi-Fi Networks";
-  }
-
-  var sInput = document.getElementById('s');
-  var pInput = document.getElementById('p');
-  var errBanner = document.createElement('div');
-  errBanner.className = 'err-banner';
-  errBanner.id = 'errBanner';
-  errBanner.textContent = 'Please select or enter a Wi-Fi network name (SSID).';
-
-  if (sInput) {
-    sInput.addEventListener('input', function() {
-      if (sInput.value.trim()) errBanner.style.display = 'none';
-    });
-  }
-
-  // Scanned network row selection, highlighting, and auto-scroll to #p
-  wrap.querySelectorAll('.wrap > div:not(.portal-hero):not(.portal-footer)').forEach(function(row) {
-    row.addEventListener('click', function() {
-      wrap.querySelectorAll('.wrap > div').forEach(function(d) { d.classList.remove('selected-net'); });
-      row.classList.add('selected-net');
-      errBanner.style.display = 'none';
-      var a = row.querySelector('a');
-      if (a && sInput) {
-        sInput.value = (a.innerText || a.textContent).trim();
-      }
-      if (pInput) {
-        pInput.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        setTimeout(function() { pInput.focus(); }, 250);
-      }
-    });
-  });
-
-  // Empty-SSID validation, connecting banner, and submit button lock
-  var form = wrap.querySelector('form');
-  if (form) {
-    var btn = form.querySelector('button[type="submit"], input[type="submit"]');
-    if (btn) {
-      if (btn.tagName === 'BUTTON') btn.innerText = 'Connect & Save to ROM';
-      else btn.value = 'Connect & Save to ROM';
-      form.insertBefore(errBanner, btn);
-    } else {
-      form.appendChild(errBanner);
-    }
-
-    var banner = document.createElement('div');
-    banner.className = 'connecting-banner';
-    banner.id = 'connBanner';
-    banner.innerHTML = "<span class='spinner'></span> Saving to ROM & Connecting...";
-    form.appendChild(banner);
-
-    form.addEventListener('submit', function(e) {
-      var ssidVal = sInput ? sInput.value.trim() : '';
-      if (!ssidVal) {
-        e.preventDefault();
-        errBanner.style.display = 'block';
-        banner.style.display = 'none';
-        if (sInput) {
-          sInput.scrollIntoView({ behavior: 'smooth', block: 'center' });
-          setTimeout(function() { sInput.focus(); }, 200);
-        }
-        return false;
-      }
-      errBanner.style.display = 'none';
-      banner.style.display = 'block';
-      if (btn) {
-        setTimeout(function() {
-          btn.disabled = true;
-        }, 20);
-      }
-    });
-  }
-
-  // Fallback IP footer hint
-  var footer = document.createElement('div');
-  footer.className = 'portal-footer';
-  footer.innerHTML = "Portal popup delayed or closed? Visit <code>http://192.168.4.1</code>";
-  wrap.appendChild(footer);
-});
-</script>
-)rawliteral";
+window.addEventListener('DOMContentLoaded', function() {var wrap = document.querySelector('.wrap');if (!wrap) return;var hero = document.createElement('div');hero.className = 'portal-hero';hero.innerHTML =
+"<div class='portal-icon'>" +"<svg width='30' height='30' viewBox='0 0 24 24' fill='none' stroke='#818cf8' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'>" +"<path d='M5 12.55a11 11 0 0 1 14.08 0'></path>" +"<path d='M1.42 9a16 16 0 0 1 21.16 0'></path>" +"<path d='M8.53 16.11a6 6 0 0 1 6.95 0'></path>" +"<line x1='12' y1='20' x2='12.01' y2='20'></line>" +"</svg></div>" +"<div class='portal-title'>ShelfSense</div>" +"<div class='portal-sub'>Smart Library Management</div>" +"<div style='margin-bottom:12px;'><span class='portal-badge'>2.4 GHz Networks Only</span></div>" +"<p class='portal-desc'>Select your library Wi-Fi network below or enter credentials manually.</p>";wrap.insertBefore(hero, wrap.firstChild);wrap.querySelectorAll('.q').forEach(function(el) {var val = parseInt(el.textContent, 10);if (!isNaN(val)) {if (val >= 65) el.classList.add('sig-strong');else if (val >= 40) el.classList.add('sig-med');else el.classList.add('sig-weak');}});var refLink = wrap.querySelector("a[href*='wifi?refresh']");if (refLink) {refLink.innerHTML = "<svg width='15' height='15' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'><path d='M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67'/></svg> Rescan Wi-Fi Networks";}
+var sInput = document.getElementById('s');var pInput = document.getElementById('p');var errBanner = document.createElement('div');errBanner.className = 'err-banner';errBanner.id = 'errBanner';errBanner.textContent = 'Please select or enter a Wi-Fi network name (SSID).';if (sInput) {sInput.addEventListener('input', function() {if (sInput.value.trim()) errBanner.style.display = 'none';});}
+wrap.querySelectorAll('.wrap > div:not(.portal-hero):not(.portal-footer)').forEach(function(row) {row.addEventListener('click', function() {wrap.querySelectorAll('.wrap > div').forEach(function(d) { d.classList.remove('selected-net'); });row.classList.add('selected-net');errBanner.style.display = 'none';var a = row.querySelector('a');if (a && sInput) {sInput.value = (a.innerText || a.textContent).trim();}
+if (pInput) {pInput.scrollIntoView({ behavior: 'smooth', block: 'center' });setTimeout(function() { pInput.focus(); }, 250);}});});var form = wrap.querySelector('form');if (form) {var btn = form.querySelector('button[type="submit"], input[type="submit"]');if (btn) {if (btn.tagName === 'BUTTON') btn.innerText = 'Connect & Save to ROM';else btn.value = 'Connect & Save to ROM';form.insertBefore(errBanner, btn);} else {form.appendChild(errBanner);}
+var banner = document.createElement('div');banner.className = 'connecting-banner';banner.id = 'connBanner';banner.innerHTML = "<span class='spinner'></span> Saving to ROM & Connecting...";form.appendChild(banner);form.addEventListener('submit', function(e) {var ssidVal = sInput ? sInput.value.trim() : '';if (!ssidVal) {e.preventDefault();errBanner.style.display = 'block';banner.style.display = 'none';if (sInput) {sInput.scrollIntoView({ behavior: 'smooth', block: 'center' });setTimeout(function() { sInput.focus(); }, 200);}
+return false;}
+errBanner.style.display = 'none';banner.style.display = 'block';if (btn) {setTimeout(function() {btn.disabled = true;}, 20);}});}
+var footer = document.createElement('div');footer.className = 'portal-footer';footer.innerHTML = "Portal popup delayed or closed? Visit <code>http://192.168.4.1</code>";wrap.appendChild(footer);});
+</script>)rawliteral";
 
 // Starts the Wi-Fi Provisioning Captive Portal on-demand or upon connection failure
 void startProvisioningPortal() {
@@ -3313,219 +2577,18 @@ String jsonEscape(const char* src) {
   return out;
 }
 
-const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
-<html lang="en"><head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ShelfSense Live Dashboard</title>
-<style>
-:root{--bg:#060913;--card:rgba(15,23,42,.86);--border:rgba(148,163,184,.14);--text:#f1f5f9;--muted:#94a3b8;--accent:#6366f1;--cyan:#06b6d4;--ok:#10b981;--warn:#f59e0b;--err:#ef4444}
-*{box-sizing:border-box;margin:0;padding:0}
-body{background:radial-gradient(circle at 15% 0%,#1e1b4b 0%,#060913 55%,#020617 100%);color:var(--text);font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;min-height:100vh;padding:18px}
-.wrap{max-width:1280px;margin:0 auto}
-.topbar{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;background:var(--card);border:1px solid var(--border);border-radius:18px;padding:16px 20px;margin-bottom:18px;backdrop-filter:blur(16px)}
-.brand{display:flex;align-items:center;gap:12px}
-.logo{width:42px;height:42px;border-radius:12px;background:linear-gradient(135deg,var(--accent),var(--cyan));display:flex;align-items:center;justify-content:center;font-weight:800;font-size:1.1rem;box-shadow:0 8px 20px -4px rgba(99,102,241,.5)}
-.brand h1{font-size:1.25rem;font-weight:800;letter-spacing:-.3px}
-.brand small{color:var(--muted);font-size:.78rem;display:block}
-.pills{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
-.pill{padding:6px 12px;border-radius:999px;font-size:.76rem;font-weight:700;border:1px solid var(--border);background:rgba(255,255,255,.04);display:inline-flex;align-items:center;gap:6px}
-.dot{width:8px;height:8px;border-radius:50%;background:var(--ok);box-shadow:0 0 8px var(--ok)}
-.dot.off{background:var(--err);box-shadow:0 0 8px var(--err)}
-.dot.warn{background:var(--warn);box-shadow:0 0 8px var(--warn)}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:16px;margin-bottom:18px}
-.card{background:var(--card);border:1px solid var(--border);border-radius:18px;padding:18px;backdrop-filter:blur(16px)}
-.card h2{font-size:.82rem;text-transform:uppercase;letter-spacing:.9px;color:var(--muted);margin-bottom:14px;display:flex;justify-content:space-between;align-items:center}
-.lcd-box{background:linear-gradient(180deg,#0f3b24 0%,#082817 100%);border:3px solid #1e293b;border-radius:12px;padding:14px 16px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:#86efac;text-shadow:0 0 8px rgba(134,239,172,.45);box-shadow:inset 0 2px 12px rgba(0,0,0,.6)}
-.lcd-box.dim{opacity:.45;filter:grayscale(.4)}
-.lcd-line{font-size:1.05rem;line-height:1.5;min-height:1.5em;white-space:pre;overflow:hidden;text-overflow:ellipsis}
-.kv{display:flex;justify-content:space-between;padding:7px 0;border-bottom:1px solid rgba(148,163,184,.08);font-size:.86rem}
-.kv:last-child{border-bottom:none}
-.kv span:first-child{color:var(--muted)}
-.kv span:last-child{font-weight:600;text-align:right}
-.badge{padding:2px 9px;border-radius:999px;font-size:.72rem;font-weight:700}
-.b-ok{background:rgba(16,185,129,.16);color:#34d399;border:1px solid rgba(16,185,129,.35)}
-.b-err{background:rgba(239,68,68,.16);color:#f87171;border:1px solid rgba(239,68,68,.35)}
-.b-warn{background:rgba(245,158,11,.16);color:#fbbf24;border:1px solid rgba(245,158,11,.35)}
-.b-info{background:rgba(99,102,241,.18);color:#a5b4fc;border:1px solid rgba(99,102,241,.35)}
-.zones{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:10px}
-.zone{padding:10px 6px;border-radius:10px;text-align:center;font-size:.75rem;border:1px solid var(--border);background:rgba(255,255,255,.03)}
-.zone.active{background:rgba(16,185,129,.22);border-color:#10b981;color:#6ee7b7;box-shadow:0 0 16px rgba(16,185,129,.35)}
-.logs-card{background:var(--card);border:1px solid var(--border);border-radius:18px;padding:18px}
-.toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;margin-bottom:12px}
-.filters{display:flex;flex-wrap:wrap;gap:6px}
-.fbtn{background:rgba(255,255,255,.05);border:1px solid var(--border);color:var(--muted);padding:5px 11px;border-radius:999px;font-size:.75rem;font-weight:700;cursor:pointer}
-.fbtn.active{background:var(--accent);color:#fff;border-color:var(--accent)}
-.loglist{max-height:340px;overflow-y:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.8rem;border:1px solid var(--border);border-radius:12px;background:rgba(2,6,23,.7)}
-.logrow{display:grid;grid-template-columns:72px 74px 78px 1fr;gap:8px;padding:7px 12px;border-bottom:1px solid rgba(148,163,184,.07);align-items:center}
-.logrow:last-child{border-bottom:none}
-.ltime{color:#64748b}.lcat{font-weight:700}.ltag{color:var(--cyan)}.lmsg{color:#e2e8f0;word-break:break-word}
-@media(max-width:640px){.logrow{grid-template-columns:62px 64px 1fr}.ltag{display:none}}
-</style></head>
-<body>
-<div class="wrap">
-  <div class="topbar">
-    <div class="brand">
-      <div class="logo">SS</div>
-      <div>
-        <h1>ShelfSense Live Dashboard</h1>
-        <small id="subInfo">Connecting to ESP32...</small>
-      </div>
-    </div>
-    <div class="pills">
-      <span class="pill"><span class="dot" id="lanDot"></span><span id="lanTxt">LAN Live</span></span>
-      <span class="pill"><span class="dot" id="fbDot"></span><span id="fbTxt">Cloud: --</span></span>
-      <span class="pill" id="clockPill">--:--:--</span>
-      <span class="pill" id="uptimePill">Uptime: --</span>
-    </div>
-  </div>
-
-  <div class="grid">
-    <div class="card">
-      <h2>16x2 I2C LCD Live Mirror <span class="badge b-info" id="lcdStateBadge">--</span></h2>
-      <div class="lcd-box" id="lcdBox">
-        <div class="lcd-line" id="lcd1">ShelfSense</div>
-        <div class="lcd-line" id="lcd2">Loading...</div>
-      </div>
-      <div style="margin-top:12px">
-        <div class="kv"><span>I2C Bus</span><span id="lcdI2c">--</span></div>
-        <div class="kv"><span>Backlight</span><span id="lcdBl">--</span></div>
-      </div>
-    </div>
-
-    <div class="card">
-      <h2>System &amp; Active Session <span class="badge b-info" id="fsmBadge">--</span></h2>
-      <div class="kv"><span>Operating Mode</span><span id="sysMode">--</span></div>
-      <div class="kv"><span>Active Student</span><span id="stuName">None</span></div>
-      <div class="kv"><span>Student UID</span><span id="stuUid">--</span></div>
-      <div class="kv"><span>Login Time</span><span id="stuTime">--</span></div>
-      <div class="kv"><span>Book Scan Window</span><span id="sessTimer">--</span></div>
-      <div class="kv"><span>Free Heap / CPU</span><span id="memCpu">--</span></div>
-    </div>
-
-    <div class="card">
-      <h2>Sensors &amp; Indicators <span class="badge b-ok" id="rfidBadge">--</span></h2>
-      <div class="kv"><span>RC522 RFID (SPI)</span><span id="rfidInfo">--</span></div>
-      <div class="kv"><span>Last Card UID</span><span id="rfidLastUid">--</span></div>
-      <div class="kv"><span>Last RFID Event</span><span id="rfidLastEv">--</span></div>
-      <div class="kv"><span>Green LED (G25)</span><span id="gLed">--</span></div>
-      <div class="kv"><span>Red LED (G26)</span><span id="rLed">--</span></div>
-      <div class="kv"><span>Buzzer (G27)</span><span id="buz">--</span></div>
-      <div class="kv"><span>Limit Switches</span><span id="swSum">--</span></div>
-    </div>
-
-    <div class="card">
-      <h2>WS2812B Strip &amp; Storage <span class="badge b-info" id="stripBadge">60 LEDs</span></h2>
-      <div class="zones" id="zonesBox">
-        <div class="zone" id="z0">Zone 1<br>S1 R1 (0-14)</div>
-        <div class="zone" id="z1">Zone 2<br>S1 R2 (15-29)</div>
-        <div class="zone" id="z2">Zone 3<br>S2 R1 (30-44)</div>
-        <div class="zone" id="z3">Zone 4<br>S2 R2 (45-59)</div>
-      </div>
-      <div style="margin-top:12px">
-        <div class="kv"><span>Wi-Fi SSID / RSSI</span><span id="wifiInfo">--</span></div>
-        <div class="kv"><span>Students / Books / Switches</span><span id="romCounts">--</span></div>
-        <div class="kv"><span>Offline Logs / Queues</span><span id="qCounts">--</span></div>
-      </div>
-    </div>
-  </div>
-
-  <div class="logs-card">
-    <div class="toolbar">
-      <div class="filters">
-        <button class="fbtn active" onclick="setFilter('ALL',this)">ALL</button>
-        <button class="fbtn" onclick="setFilter('RFID',this)">RFID</button>
-        <button class="fbtn" onclick="setFilter('SENSOR',this)">SWITCHES</button>
-        <button class="fbtn" onclick="setFilter('SYSTEM',this)">SYSTEM</button>
-        <button class="fbtn" onclick="setFilter('CLOUD',this)">CLOUD</button>
-        <button class="fbtn" onclick="setFilter('COMMAND',this)">COMMANDS</button>
-        <button class="fbtn" onclick="setFilter('ERROR',this)">ERRORS</button>
-      </div>
-      <span style="color:var(--muted);font-size:.78rem" id="logMeta">Auto-refresh: 1.5s</span>
-    </div>
-    <div class="loglist" id="logList"><div class="logrow"><span class="lmsg">Waiting for telemetry...</span></div></div>
-  </div>
-</div>
+const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ShelfSense Live Dashboard</title>
+<style>:root{--bg:#060913;--card:rgba(15,23,42,.86);--border:rgba(148,163,184,.14);--text:#f1f5f9;--muted:#94a3b8;--accent:#6366f1;--cyan:#06b6d4;--ok:#10b981;--warn:#f59e0b;--err:#ef4444}*{box-sizing:border-box;margin:0;padding:0}body{background:radial-gradient(circle at 15% 0%,#1e1b4b 0%,#060913 55%,#020617 100%);color:var(--text);font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;min-height:100vh;padding:18px}.wrap{max-width:1280px;margin:0 auto}.topbar{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;background:var(--card);border:1px solid var(--border);border-radius:18px;padding:16px 20px;margin-bottom:18px;backdrop-filter:blur(16px)}.brand{display:flex;align-items:center;gap:12px}.logo{width:42px;height:42px;border-radius:12px;background:linear-gradient(135deg,var(--accent),var(--cyan));display:flex;align-items:center;justify-content:center;font-weight:800;font-size:1.1rem;box-shadow:0 8px 20px -4px rgba(99,102,241,.5)}.brand h1{font-size:1.25rem;font-weight:800;letter-spacing:-.3px}.brand small{color:var(--muted);font-size:.78rem;display:block}.pills{display:flex;flex-wrap:wrap;gap:8px;align-items:center}.pill{padding:6px 12px;border-radius:999px;font-size:.76rem;font-weight:700;border:1px solid var(--border);background:rgba(255,255,255,.04);display:inline-flex;align-items:center;gap:6px}.dot{width:8px;height:8px;border-radius:50%;background:var(--ok);box-shadow:0 0 8px var(--ok)}.dot.off{background:var(--err);box-shadow:0 0 8px var(--err)}.dot.warn{background:var(--warn);box-shadow:0 0 8px var(--warn)}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:16px;margin-bottom:18px}.card{background:var(--card);border:1px solid var(--border);border-radius:18px;padding:18px;backdrop-filter:blur(16px)}.card h2{font-size:.82rem;text-transform:uppercase;letter-spacing:.9px;color:var(--muted);margin-bottom:14px;display:flex;justify-content:space-between;align-items:center}.lcd-box{background:linear-gradient(180deg,#0f3b24 0%,#082817 100%);border:3px solid #1e293b;border-radius:12px;padding:14px 16px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:#86efac;text-shadow:0 0 8px rgba(134,239,172,.45);box-shadow:inset 0 2px 12px rgba(0,0,0,.6)}.lcd-box.dim{opacity:.45;filter:grayscale(.4)}.lcd-line{font-size:1.05rem;line-height:1.5;min-height:1.5em;white-space:pre;overflow:hidden;text-overflow:ellipsis}.kv{display:flex;justify-content:space-between;padding:7px 0;border-bottom:1px solid rgba(148,163,184,.08);font-size:.86rem}.kv:last-child{border-bottom:none}.kv span:first-child{color:var(--muted)}.kv span:last-child{font-weight:600;text-align:right}.badge{padding:2px 9px;border-radius:999px;font-size:.72rem;font-weight:700}.b-ok{background:rgba(16,185,129,.16);color:#34d399;border:1px solid rgba(16,185,129,.35)}.b-err{background:rgba(239,68,68,.16);color:#f87171;border:1px solid rgba(239,68,68,.35)}.b-warn{background:rgba(245,158,11,.16);color:#fbbf24;border:1px solid rgba(245,158,11,.35)}.b-info{background:rgba(99,102,241,.18);color:#a5b4fc;border:1px solid rgba(99,102,241,.35)}.zones{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:10px}.zone{padding:10px 6px;border-radius:10px;text-align:center;font-size:.75rem;border:1px solid var(--border);background:rgba(255,255,255,.03)}.zone.active{background:rgba(16,185,129,.22);border-color:#10b981;color:#6ee7b7;box-shadow:0 0 16px rgba(16,185,129,.35)}.logs-card{background:var(--card);border:1px solid var(--border);border-radius:18px;padding:18px}.toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;margin-bottom:12px}.filters{display:flex;flex-wrap:wrap;gap:6px}.fbtn{background:rgba(255,255,255,.05);border:1px solid var(--border);color:var(--muted);padding:5px 11px;border-radius:999px;font-size:.75rem;font-weight:700;cursor:pointer}.fbtn.active{background:var(--accent);color:#fff;border-color:var(--accent)}.loglist{max-height:340px;overflow-y:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.8rem;border:1px solid var(--border);border-radius:12px;background:rgba(2,6,23,.7)}.logrow{display:grid;grid-template-columns:72px 74px 78px 1fr;gap:8px;padding:7px 12px;border-bottom:1px solid rgba(148,163,184,.07);align-items:center}.logrow:last-child{border-bottom:none}.ltime{color:#64748b}.lcat{font-weight:700}.ltag{color:var(--cyan)}.lmsg{color:#e2e8f0;word-break:break-word}@media(max-width:640px){.logrow{grid-template-columns:62px 64px 1fr}.ltag{display:none}}</style>
+</head><body><div class="wrap"><div class="topbar"><div class="brand"><div class="logo">SS</div><div><h1>ShelfSense Live Dashboard</h1><small id="subInfo">Connecting to ESP32...</small></div></div><div class="pills"><span class="pill"><span class="dot" id="lanDot"></span><span id="lanTxt">LAN Live</span></span><span class="pill"><span class="dot" id="fbDot"></span><span id="fbTxt">Cloud: --</span></span><span class="pill" id="clockPill">--:--:--</span><span class="pill" id="uptimePill">Uptime: --</span></div></div><div class="grid"><div class="card"><h2>16x2 I2C LCD Live Mirror <span class="badge b-info" id="lcdStateBadge">--</span></h2><div class="lcd-box" id="lcdBox"><div class="lcd-line" id="lcd1">ShelfSense</div><div class="lcd-line" id="lcd2">Loading...</div></div><div style="margin-top:12px"><div class="kv"><span>I2C Bus</span><span id="lcdI2c">--</span></div><div class="kv"><span>Backlight</span><span id="lcdBl">--</span></div></div></div><div class="card"><h2>System &amp; Active Session <span class="badge b-info" id="fsmBadge">--</span></h2><div class="kv"><span>Operating Mode</span><span id="sysMode">--</span></div><div class="kv"><span>Active Student</span><span id="stuName">None</span></div><div class="kv"><span>Student UID</span><span id="stuUid">--</span></div><div class="kv"><span>Login Time</span><span id="stuTime">--</span></div><div class="kv"><span>Book Scan Window</span><span id="sessTimer">--</span></div><div class="kv"><span>Free Heap / CPU</span><span id="memCpu">--</span></div></div><div class="card"><h2>Sensors &amp; Indicators <span class="badge b-ok" id="rfidBadge">--</span></h2><div class="kv"><span>RC522 RFID (SPI)</span><span id="rfidInfo">--</span></div><div class="kv"><span>Last Card UID</span><span id="rfidLastUid">--</span></div><div class="kv"><span>Last RFID Event</span><span id="rfidLastEv">--</span></div><div class="kv"><span>Green LED (G25)</span><span id="gLed">--</span></div><div class="kv"><span>Red LED (G26)</span><span id="rLed">--</span></div><div class="kv"><span>Buzzer (G27)</span><span id="buz">--</span></div><div class="kv"><span>Limit Switches</span><span id="swSum">--</span></div></div><div class="card"><h2>WS2812B Strip &amp; Storage <span class="badge b-info" id="stripBadge">60 LEDs</span></h2><div class="zones" id="zonesBox"><div class="zone" id="z0">Zone 1<br>S1 R1 (0-14)</div><div class="zone" id="z1">Zone 2<br>S1 R2 (15-29)</div><div class="zone" id="z2">Zone 3<br>S2 R1 (30-44)</div><div class="zone" id="z3">Zone 4<br>S2 R2 (45-59)</div></div><div style="margin-top:12px"><div class="kv"><span>Wi-Fi SSID / RSSI</span><span id="wifiInfo">--</span></div><div class="kv"><span>Students / Books / Switches</span><span id="romCounts">--</span></div><div class="kv"><span>Offline Logs / Queues</span><span id="qCounts">--</span></div></div></div></div><div class="logs-card"><div class="toolbar"><div class="filters"><button class="fbtn active" onclick="setFilter('ALL',this)">ALL</button><button class="fbtn" onclick="setFilter('RFID',this)">RFID</button><button class="fbtn" onclick="setFilter('SENSOR',this)">SWITCHES</button><button class="fbtn" onclick="setFilter('SYSTEM',this)">SYSTEM</button><button class="fbtn" onclick="setFilter('CLOUD',this)">CLOUD</button><button class="fbtn" onclick="setFilter('COMMAND',this)">COMMANDS</button><button class="fbtn" onclick="setFilter('ERROR',this)">ERRORS</button></div><span style="color:var(--muted);font-size:.78rem" id="logMeta">Auto-refresh: 1.5s</span></div><div class="loglist" id="logList"><div class="logrow"><span class="lmsg">Waiting for telemetry...</span></div></div></div></div>
 <script>
-let curFilter='ALL', lastData=null;
-function setFilter(f,btn){
-  curFilter=f;
-  document.querySelectorAll('.fbtn').forEach(b=>b.classList.remove('active'));
-  btn.classList.add('active');
-  if(lastData) renderLogs(lastData.logs);
-}
-function fmtUp(ms){
-  let s=Math.floor(ms/1000),d=Math.floor(s/86400);s%=86400;
-  let h=Math.floor(s/3600);s%=3600;let m=Math.floor(s/60);s%=60;
-  return (d?d+'d ':'')+String(h).padStart(2,'0')+'h '+String(m).padStart(2,'0')+'m '+String(s).padStart(2,'0')+'s';
-}
+let curFilter='ALL', lastData=null;function setFilter(f,btn){curFilter=f;document.querySelectorAll('.fbtn').forEach(b=>b.classList.remove('active'));btn.classList.add('active');if(lastData) renderLogs(lastData.logs);}
+function fmtUp(ms){let s=Math.floor(ms/1000),d=Math.floor(s/86400);s%=86400;let h=Math.floor(s/3600);s%=3600;let m=Math.floor(s/60);s%=60;return (d?d+'d ':'')+String(h).padStart(2,'0')+'h '+String(m).padStart(2,'0')+'m '+String(s).padStart(2,'0')+'s';}
 function esc(t){return String(t||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
-function renderLogs(logs){
-  const box=document.getElementById('logList');
-  const filtered=(logs||[]).filter(l=>curFilter==='ALL'||l.cat===curFilter);
-  if(!filtered.length){box.innerHTML='<div class="logrow"><span class="lmsg">No logs in this category yet.</span></div>';return;}
-  box.innerHTML=filtered.map(l=>{
-    let c=l.cat==='ERROR'?'#f87171':(l.cat==='RFID'?'#34d399':(l.cat==='SENSOR'?'#22d3ee':(l.cat==='COMMAND'?'#fbbf24':'#a5b4fc')));
-    return `<div class="logrow"><span class="ltime">${esc(l.time)}</span><span class="lcat" style="color:${c}">${esc(l.cat)}</span><span class="ltag">${esc(l.tag)}</span><span class="lmsg">${esc(l.msg)}</span></div>`;
-  }).join('');
-}
-async function poll(){
-  try{
-    const r=await fetch('/api/status',{cache:'no-store'});
-    const d=await r.json();
-    lastData=d;
-    document.getElementById('lanDot').className='dot';
-    document.getElementById('lanTxt').textContent='LAN Live :'+d.system.port;
-    document.getElementById('subInfo').textContent=`${d.network.ip} • ${d.network.mac} • ${d.system.ntpSynced?'IST Time':'Uptime Clock'}`;
-    document.getElementById('clockPill').textContent=d.system.time;
-    document.getElementById('uptimePill').textContent='Up: '+fmtUp(d.system.uptimeMs);
-    const fbOn=d.network.firebaseReady;
-    document.getElementById('fbDot').className='dot '+(fbOn?'':'warn');
-    document.getElementById('fbTxt').textContent=fbOn?'Cloud: Online':'Cloud: Offline (Local Mode)';
-
-    document.getElementById('lcd1').textContent=d.lcd.line1||' ';
-    document.getElementById('lcd2').textContent=d.lcd.line2||' ';
-    document.getElementById('lcdBox').className='lcd-box'+(d.lcd.backlight?'':' dim');
-    document.getElementById('lcdI2c').textContent=d.lcd.i2cOk?('OK @ '+d.lcd.i2cAddr):'NOT FOUND';
-    document.getElementById('lcdBl').textContent=d.lcd.backlight?'ON':'OFF (Auto-dimmed)';
-    document.getElementById('lcdStateBadge').textContent=d.lcd.i2cOk?'I2C OK':'I2C ERR';
-
-    document.getElementById('fsmBadge').textContent=d.system.state;
-    document.getElementById('sysMode').textContent=d.system.restMode?'REST MODE':'NORMAL STANDBY';
-    document.getElementById('stuName').textContent=d.session.active?d.session.studentName:'None';
-    document.getElementById('stuUid').textContent=d.session.active?d.session.studentUID:'--';
-    document.getElementById('stuTime').textContent=d.session.active?d.session.loginTime:'--';
-    document.getElementById('sessTimer').textContent=d.session.active?(d.session.timeoutRemainSec+'s left'):'--';
-    document.getElementById('memCpu').textContent=Math.round(d.system.freeHeap/1024)+' KB / '+d.system.cpuMhz+' MHz';
-
-    const rf=d.sensors.rfid;
-    document.getElementById('rfidBadge').className='badge '+(rf.online?'b-ok':'b-err');
-    document.getElementById('rfidBadge').textContent=rf.online?'ONLINE':'OFFLINE';
-    document.getElementById('rfidInfo').textContent=`Ver ${rf.versionHex} • Ant ${rf.antennaOn?'ON':'OFF'}`;
-    document.getElementById('rfidLastUid').textContent=rf.lastUid;
-    document.getElementById('rfidLastEv').textContent=rf.lastEvent;
-    document.getElementById('gLed').textContent=d.sensors.greenLed.state?'HIGH (ON)':'LOW (OFF)';
-    document.getElementById('rLed').textContent=d.sensors.redLed.state?'HIGH (ON)':'LOW (OFF)';
-    document.getElementById('buz').textContent=d.sensors.buzzer.state?'ACTIVE':'IDLE';
-    const sws=d.sensors.switches||[];
-    document.getElementById('swSum').textContent=sws.map(s=>`#${s.id}(S${s.shelf}R${s.rack}:${s.present?'IN':'OUT'})`).join(' ');
-
-    const az=d.sensors.strip.activeZone;
-    document.getElementById('stripBadge').textContent=az>=0?('Zone '+(az+1)+' Lit'):'Idle (60 LEDs)';
-    for(let i=0;i<4;i++){
-      document.getElementById('z'+i).className='zone'+(i===az?' active':'');
-    }
-    document.getElementById('wifiInfo').textContent=`${d.network.ssid} (${d.network.rssi} dBm)`;
-    document.getElementById('romCounts').textContent=`${d.storage.studentsCount}S / ${d.storage.booksCount}B / ${d.storage.switchesCount}SW`;
-    document.getElementById('qCounts').textContent=`${d.storage.offlineLogsCount} ROM / Q:${d.storage.fsQueue}+${d.storage.cmdQueue}`;
-    renderLogs(d.logs);
-  }catch(e){
-    document.getElementById('lanDot').className='dot off';
-    document.getElementById('lanTxt').textContent='Reconnecting...';
-  }
-}
-poll();
-setInterval(poll,1500);
+function renderLogs(logs){const box=document.getElementById('logList');const filtered=(logs||[]).filter(l=>curFilter==='ALL'||l.cat===curFilter);if(!filtered.length){box.innerHTML='<div class="logrow"><span class="lmsg">No logs in this category yet.</span></div>';return;}
+box.innerHTML=filtered.map(l=>{let c=l.cat==='ERROR'?'#f87171':(l.cat==='RFID'?'#34d399':(l.cat==='SENSOR'?'#22d3ee':(l.cat==='COMMAND'?'#fbbf24':'#a5b4fc')));return `<div class="logrow"><span class="ltime">${esc(l.time)}</span><span class="lcat" style="color:${c}">${esc(l.cat)}</span><span class="ltag">${esc(l.tag)}</span><span class="lmsg">${esc(l.msg)}</span></div>`;}).join('');}
+async function poll(){try{const r=await fetch('/api/status',{cache:'no-store'});const d=await r.json();lastData=d;document.getElementById('lanDot').className='dot';document.getElementById('lanTxt').textContent='LAN Live :'+d.system.port;document.getElementById('subInfo').textContent=`${d.network.ip} • ${d.network.mac} • ${d.system.ntpSynced?'IST Time':'Uptime Clock'}`;document.getElementById('clockPill').textContent=d.system.time;document.getElementById('uptimePill').textContent='Up: '+fmtUp(d.system.uptimeMs);const fbOn=d.network.firebaseReady;document.getElementById('fbDot').className='dot '+(fbOn?'':'warn');document.getElementById('fbTxt').textContent=fbOn?'Cloud: Online':'Cloud: Offline (Local Mode)';document.getElementById('lcd1').textContent=d.lcd.line1||' ';document.getElementById('lcd2').textContent=d.lcd.line2||' ';document.getElementById('lcdBox').className='lcd-box'+(d.lcd.backlight?'':' dim');document.getElementById('lcdI2c').textContent=d.lcd.i2cOk?('OK @ '+d.lcd.i2cAddr):'NOT FOUND';document.getElementById('lcdBl').textContent=d.lcd.backlight?'ON':'OFF (Auto-dimmed)';document.getElementById('lcdStateBadge').textContent=d.lcd.i2cOk?'I2C OK':'I2C ERR';document.getElementById('fsmBadge').textContent=d.system.state;document.getElementById('sysMode').textContent=d.system.restMode?'REST MODE':'NORMAL STANDBY';document.getElementById('stuName').textContent=d.session.active?d.session.studentName:'None';document.getElementById('stuUid').textContent=d.session.active?d.session.studentUID:'--';document.getElementById('stuTime').textContent=d.session.active?d.session.loginTime:'--';document.getElementById('sessTimer').textContent=d.session.active?(d.session.timeoutRemainSec+'s left'):'--';document.getElementById('memCpu').textContent=Math.round(d.system.freeHeap/1024)+' KB / '+d.system.cpuMhz+' MHz';const rf=d.sensors.rfid;document.getElementById('rfidBadge').className='badge '+(rf.online?'b-ok':'b-err');document.getElementById('rfidBadge').textContent=rf.online?'ONLINE':'OFFLINE';document.getElementById('rfidInfo').textContent=`Ver ${rf.versionHex} • Ant ${rf.antennaOn?'ON':'OFF'}`;document.getElementById('rfidLastUid').textContent=rf.lastUid;document.getElementById('rfidLastEv').textContent=rf.lastEvent;document.getElementById('gLed').textContent=d.sensors.greenLed.state?'HIGH (ON)':'LOW (OFF)';document.getElementById('rLed').textContent=d.sensors.redLed.state?'HIGH (ON)':'LOW (OFF)';document.getElementById('buz').textContent=d.sensors.buzzer.state?'ACTIVE':'IDLE';const sws=d.sensors.switches||[];document.getElementById('swSum').textContent=sws.map(s=>`#${s.id}(S${s.shelf}R${s.rack}:${s.present?'IN':'OUT'})`).join(' ');const az=d.sensors.strip.activeZone;document.getElementById('stripBadge').textContent=az>=0?('Zone '+(az+1)+' Lit'):'Idle (60 LEDs)';for(let i=0;i<4;i++){document.getElementById('z'+i).className='zone'+(i===az?' active':'');}
+document.getElementById('wifiInfo').textContent=`${d.network.ssid} (${d.network.rssi} dBm)`;document.getElementById('romCounts').textContent=`${d.storage.studentsCount}S / ${d.storage.booksCount}B / ${d.storage.switchesCount}SW`;document.getElementById('qCounts').textContent=`${d.storage.offlineLogsCount} ROM / Q:${d.storage.fsQueue}+${d.storage.cmdQueue}`;renderLogs(d.logs);}catch(e){document.getElementById('lanDot').className='dot off';document.getElementById('lanTxt').textContent='Reconnecting...';}}
+poll();setInterval(poll,1500);
 </script>
 </body></html>)rawliteral";
 
@@ -3969,437 +3032,196 @@ void readCardUID(char* outBuffer, size_t maxLen) {
 // SECTION 8: OFFLINE-FIRST ROSTER SYNC & VERIFICATION (FIRESTORE & NVS FLASH)
 // =========================================================================================
 
-// Retrieve student record from persistent ROM (Preferences NVS)
-bool getStudentFromROM(const char* uid, StudentRecord& outRecord) {
-  if (!uid || uid[0] == '\0') return false;
-  String cleanUID = String(uid);
-  cleanUID.trim();
-  cleanUID.toUpperCase();
-
-  String val = "";
-  bool found = false;
-
+// Shared NVS index helpers ("__uids__" comma-separated list protected by nvsMutex)
+static std::vector<String> getNVSIndexedKeys(Preferences& prefs) {
+  std::vector<String> list;
   xSemaphoreTake(nvsMutex, portMAX_DELAY);
-  if (studentPrefs.isKey(cleanUID.c_str())) {
-    val = studentPrefs.getString(cleanUID.c_str(), "");
-    found = (val.length() > 0);
+  String raw = prefs.getString("__uids__", "");
+  xSemaphoreGive(nvsMutex);
+  for (int start = 0; start < (int)raw.length();) {
+    int comma = raw.indexOf(',', start);
+    String tok = (comma >= 0) ? raw.substring(start, comma) : raw.substring(start);
+    tok.trim();
+    if (tok.length() > 0) list.push_back(tok);
+    if (comma < 0) break;
+    start = comma + 1;
+  }
+  return list;
+}
+
+static void saveNVSIndexedKey(Preferences& prefs, const String& cleanKey, const String& val) {
+  xSemaphoreTake(nvsMutex, portMAX_DELAY);
+  prefs.putString(cleanKey.c_str(), val);
+  String raw = prefs.getString("__uids__", "");
+  bool exists = false;
+  for (int start = 0; start < (int)raw.length();) {
+    int comma = raw.indexOf(',', start);
+    String tok = (comma >= 0) ? raw.substring(start, comma) : raw.substring(start);
+    tok.trim();
+    if (tok == cleanKey) { exists = true; break; }
+    if (comma < 0) break;
+    start = comma + 1;
+  }
+  if (!exists) {
+    if (raw.length() > 0) raw += ",";
+    raw += cleanKey;
+    prefs.putString("__uids__", raw);
   }
   xSemaphoreGive(nvsMutex);
+}
 
-  if (!found) {
-    return false;
+static void removeNVSIndexedKey(Preferences& prefs, const char* key) {
+  if (!key || key[0] == '\0') return;
+  String cleanKey(key); cleanKey.trim(); cleanKey.toUpperCase();
+  xSemaphoreTake(nvsMutex, portMAX_DELAY);
+  prefs.remove(cleanKey.c_str());
+  String raw = prefs.getString("__uids__", "");
+  if (raw.length() > 0) {
+    String rebuilt = "";
+    for (int start = 0; start < (int)raw.length();) {
+      int comma = raw.indexOf(',', start);
+      String tok = (comma >= 0) ? raw.substring(start, comma) : raw.substring(start);
+      tok.trim();
+      if (tok.length() > 0 && tok != cleanKey) {
+        if (rebuilt.length() > 0) rebuilt += ",";
+        rebuilt += tok;
+      }
+      if (comma < 0) break;
+      start = comma + 1;
+    }
+    prefs.putString("__uids__", rebuilt);
   }
+  xSemaphoreGive(nvsMutex);
+}
 
+static String readNVSString(Preferences& prefs, const char* key, String& outClean) {
+  if (!key || key[0] == '\0') return "";
+  outClean = String(key); outClean.trim(); outClean.toUpperCase();
+  String val = "";
+  xSemaphoreTake(nvsMutex, portMAX_DELAY);
+  if (prefs.isKey(outClean.c_str())) val = prefs.getString(outClean.c_str(), "");
+  xSemaphoreGive(nvsMutex);
+  return val;
+}
+
+static bool isInputOnlyNoPullupPin(uint8_t pin) {
+  return (pin == 34 || pin == 35 || pin == 36 || pin == 39);
+}
+
+static String formatSwitchNVSValue(const SwitchConfigEntry& e) {
+  String book = e.bookUID; book.trim(); book.toUpperCase();
+  bool pu = e.hasInternalPullup && !isInputOnlyNoPullupPin(e.pin);
+  return String(e.id) + "|" + String(e.pin) + "|" + (pu ? "1" : "0") + "|" +
+         String(e.shelf) + "|" + String(e.rack) + "|" + String(e.slot) + "|" +
+         (e.active ? "1" : "0") + "|" + book;
+}
+
+// Retrieve/store/remove student records in persistent ROM ("students")
+bool getStudentFromROM(const char* uid, StudentRecord& outRecord) {
+  String cleanUID, val = readNVSString(studentPrefs, uid, cleanUID);
+  if (val.length() == 0) return false;
   int sep = val.indexOf('|');
+  String nameStr = (sep >= 0) ? val.substring(0, sep) : val;
+  nameStr.trim();
+  strncpy(outRecord.name, nameStr.c_str(), sizeof(outRecord.name) - 1);
+  outRecord.name[sizeof(outRecord.name) - 1] = '\0';
   if (sep >= 0) {
-    String nameStr = val.substring(0, sep);
-    nameStr.trim();
-    strncpy(outRecord.name, nameStr.c_str(), sizeof(outRecord.name) - 1);
-    outRecord.name[sizeof(outRecord.name) - 1] = '\0';
-    String actStr = val.substring(sep + 1);
-    actStr.trim();
-    outRecord.active = (actStr == "1" || actStr == "true");
+    String act = val.substring(sep + 1); act.trim();
+    outRecord.active = (act == "1" || act == "true");
   } else {
-    strncpy(outRecord.name, val.c_str(), sizeof(outRecord.name) - 1);
-    outRecord.name[sizeof(outRecord.name) - 1] = '\0';
     outRecord.active = true;
   }
   return true;
 }
 
-// Stores or updates student credentials & active status in persistent ROM (NVS)
 void saveStudentToROM(const char* uid, const char* name, bool active) {
   if (!uid || uid[0] == '\0' || !name || name[0] == '\0') return;
-  String cleanUID = String(uid);
-  cleanUID.trim();
-  cleanUID.toUpperCase();
-
-  String val = String(name) + "|" + (active ? "1" : "0");
-
-  xSemaphoreTake(nvsMutex, portMAX_DELAY);
-  studentPrefs.putString(cleanUID.c_str(), val);
-
-  // Maintain UID in __uids__ list
-  String uids = studentPrefs.getString("__uids__", "");
-  bool exists = false;
-  int start = 0;
-  while (start < uids.length()) {
-    int comma = uids.indexOf(',', start);
-    String token = (comma >= 0) ? uids.substring(start, comma) : uids.substring(start);
-    token.trim();
-    if (token == cleanUID) {
-      exists = true;
-      break;
-    }
-    if (comma < 0) break;
-    start = comma + 1;
-  }
-  if (!exists) {
-    if (uids.length() > 0) uids += ",";
-    uids += cleanUID;
-    studentPrefs.putString("__uids__", uids);
-  }
-  xSemaphoreGive(nvsMutex);
+  String cleanUID(uid); cleanUID.trim(); cleanUID.toUpperCase();
+  saveNVSIndexedKey(studentPrefs, cleanUID, String(name) + "|" + (active ? "1" : "0"));
 }
 
-// Removes a student from persistent ROM (NVS)
-void removeStudentFromROM(const char* uid) {
-  if (!uid || uid[0] == '\0') return;
-  String cleanUID = String(uid);
-  cleanUID.trim();
-  cleanUID.toUpperCase();
+void removeStudentFromROM(const char* uid) { removeNVSIndexedKey(studentPrefs, uid); }
+std::vector<String> getAllROMUIDs() { return getNVSIndexedKeys(studentPrefs); }
 
-  xSemaphoreTake(nvsMutex, portMAX_DELAY);
-  studentPrefs.remove(cleanUID.c_str());
-
-  String uids = studentPrefs.getString("__uids__", "");
-  if (uids.length() > 0) {
-    String newUids = "";
-    int start = 0;
-    while (start < uids.length()) {
-      int comma = uids.indexOf(',', start);
-      String token = (comma >= 0) ? uids.substring(start, comma) : uids.substring(start);
-      token.trim();
-      if (token.length() > 0 && token != cleanUID) {
-        if (newUids.length() > 0) newUids += ",";
-        newUids += token;
-      }
-      if (comma < 0) break;
-      start = comma + 1;
-    }
-    studentPrefs.putString("__uids__", newUids);
-  }
-  xSemaphoreGive(nvsMutex);
-}
-
-// Reads all student UIDs currently indexed in persistent ROM (NVS)
-std::vector<String> getAllROMUIDs() {
-  std::vector<String> list;
-  xSemaphoreTake(nvsMutex, portMAX_DELAY);
-  String uids = studentPrefs.getString("__uids__", "");
-  xSemaphoreGive(nvsMutex);
-  int start = 0;
-  while (start < uids.length()) {
-    int comma = uids.indexOf(',', start);
-    String token = (comma >= 0) ? uids.substring(start, comma) : uids.substring(start);
-    token.trim();
-    if (token.length() > 0) {
-      list.push_back(token);
-    }
-    if (comma < 0) break;
-    start = comma + 1;
-  }
-  return list;
-}
-
-// Retrieve book record from persistent ROM (Preferences NVS)
+// Retrieve/store/remove book records in persistent ROM ("books")
 bool getBookFromROM(const char* uid, BookRecord& outRecord) {
-  if (!uid || uid[0] == '\0') return false;
-  String cleanUID = String(uid);
-  cleanUID.trim();
-  cleanUID.toUpperCase();
-
-  String val = "";
-  bool foundInNVS = false;
-
-  xSemaphoreTake(nvsMutex, portMAX_DELAY);
-  if (bookPrefs.isKey(cleanUID.c_str())) {
-    val = bookPrefs.getString(cleanUID.c_str(), "");
-    foundInNVS = (val.length() > 0);
+  String cleanUID, val = readNVSString(bookPrefs, uid, cleanUID);
+  if (val.length() == 0) return false;
+  int pipes = 0;
+  for (int i = 0; i < (int)val.length(); i++) if (val[i] == '|') pipes++;
+  int actEnd = val.length();
+  outRecord.slot = 0;
+  if (pipes >= 4) {
+    int p4 = val.lastIndexOf('|');
+    if (p4 >= 0) { String s = val.substring(p4 + 1); s.trim(); outRecord.slot = (uint8_t)s.toInt(); actEnd = p4; }
   }
-  xSemaphoreGive(nvsMutex);
-
-  if (foundInNVS) {
-    // Parse format: title|shelf|rack|active(|slot) from right to left
-    int pipeCount = 0;
-    for (int i = 0; i < (int)val.length(); i++) {
-      if (val[i] == '|') pipeCount++;
-    }
-
-    int actEnd = val.length();
-    outRecord.slot = 0;
-    if (pipeCount >= 4) {
-      int p4 = val.lastIndexOf('|');
-      if (p4 >= 0) {
-        String slotStr = val.substring(p4 + 1);
-        slotStr.trim();
-        outRecord.slot = (uint8_t)slotStr.toInt();
-        actEnd = p4;
-      }
-    }
-
-    int p3 = val.lastIndexOf('|', actEnd - 1);
-    if (p3 >= 0) {
-      String actStr = val.substring(p3 + 1, actEnd);
-      actStr.trim();
-      outRecord.active = (actStr == "1" || actStr == "true");
-
-      int p2 = val.lastIndexOf('|', p3 - 1);
-      if (p2 >= 0) {
-        String rackStr = val.substring(p2 + 1, p3);
-        rackStr.trim();
-        outRecord.rack = (uint8_t)rackStr.toInt();
-
-        int p1 = val.lastIndexOf('|', p2 - 1);
-        if (p1 >= 0) {
-          String shelfStr = val.substring(p1 + 1, p2);
-          shelfStr.trim();
-          outRecord.shelf = (uint8_t)shelfStr.toInt();
-
-          String titleStr = val.substring(0, p1);
-          titleStr.trim();
-          strncpy(outRecord.title, titleStr.c_str(), sizeof(outRecord.title) - 1);
-          outRecord.title[sizeof(outRecord.title) - 1] = '\0';
-          return true;
-        }
-      }
-    }
-    Serial.print(F("[BOOK-ROM] WARN: Malformed NVS entry for UID ["));
-    Serial.print(cleanUID);
-    Serial.println(F("]; ignoring record."));
+  int p3 = val.lastIndexOf('|', actEnd - 1);
+  int p2 = (p3 >= 0) ? val.lastIndexOf('|', p3 - 1) : -1;
+  int p1 = (p2 >= 0) ? val.lastIndexOf('|', p2 - 1) : -1;
+  if (p1 < 0) {
+    Serial.printf("[BOOK-ROM] WARN: Malformed NVS entry for UID [%s]; ignoring.\n", cleanUID.c_str());
     return false;
   }
-
-  return false;
+  String act = val.substring(p3 + 1, actEnd); act.trim();
+  String rack = val.substring(p2 + 1, p3); rack.trim();
+  String shelf = val.substring(p1 + 1, p2); shelf.trim();
+  String title = val.substring(0, p1); title.trim();
+  outRecord.active = (act == "1" || act == "true");
+  outRecord.rack = (uint8_t)rack.toInt();
+  outRecord.shelf = (uint8_t)shelf.toInt();
+  strncpy(outRecord.title, title.c_str(), sizeof(outRecord.title) - 1);
+  outRecord.title[sizeof(outRecord.title) - 1] = '\0';
+  return true;
 }
 
-// Stores or updates book metadata in persistent ROM (NVS)
 void saveBookToROM(const char* uid, const char* title, uint8_t shelf, uint8_t rack, bool active, uint8_t slot) {
   if (!uid || uid[0] == '\0' || !title || title[0] == '\0') return;
-  String cleanUID = String(uid);
-  cleanUID.trim();
-  cleanUID.toUpperCase();
-
+  String cleanUID(uid); cleanUID.trim(); cleanUID.toUpperCase();
   String val = String(title) + "|" + String(shelf) + "|" + String(rack) + "|" + (active ? "1" : "0") + "|" + String(slot);
-
-  xSemaphoreTake(nvsMutex, portMAX_DELAY);
-  bookPrefs.putString(cleanUID.c_str(), val);
-
-  // Maintain UID in __uids__ list
-  String uids = bookPrefs.getString("__uids__", "");
-  bool exists = false;
-  int start = 0;
-  while (start < uids.length()) {
-    int comma = uids.indexOf(',', start);
-    String token = (comma >= 0) ? uids.substring(start, comma) : uids.substring(start);
-    token.trim();
-    if (token == cleanUID) {
-      exists = true;
-      break;
-    }
-    if (comma < 0) break;
-    start = comma + 1;
-  }
-  if (!exists) {
-    if (uids.length() > 0) uids += ",";
-    uids += cleanUID;
-    bookPrefs.putString("__uids__", uids);
-  }
-  xSemaphoreGive(nvsMutex);
+  saveNVSIndexedKey(bookPrefs, cleanUID, val);
   refreshBookSwitchMappings();
 }
 
-// Removes a book from persistent ROM (NVS)
-void removeBookFromROM(const char* uid) {
-  if (!uid || uid[0] == '\0') return;
-  String cleanUID = String(uid);
-  cleanUID.trim();
-  cleanUID.toUpperCase();
-
-  xSemaphoreTake(nvsMutex, portMAX_DELAY);
-  bookPrefs.remove(cleanUID.c_str());
-
-  String uids = bookPrefs.getString("__uids__", "");
-  if (uids.length() > 0) {
-    String newUids = "";
-    int start = 0;
-    while (start < uids.length()) {
-      int comma = uids.indexOf(',', start);
-      String token = (comma >= 0) ? uids.substring(start, comma) : uids.substring(start);
-      token.trim();
-      if (token.length() > 0 && token != cleanUID) {
-        if (newUids.length() > 0) newUids += ",";
-        newUids += token;
-      }
-      if (comma < 0) break;
-      start = comma + 1;
-    }
-    bookPrefs.putString("__uids__", newUids);
-  }
-  xSemaphoreGive(nvsMutex);
-}
-
-// Reads all book UIDs currently indexed in persistent ROM (NVS)
-std::vector<String> getAllROMBookUIDs() {
-  std::vector<String> list;
-  xSemaphoreTake(nvsMutex, portMAX_DELAY);
-  String uids = bookPrefs.getString("__uids__", "");
-  xSemaphoreGive(nvsMutex);
-  int start = 0;
-  while (start < uids.length()) {
-    int comma = uids.indexOf(',', start);
-    String token = (comma >= 0) ? uids.substring(start, comma) : uids.substring(start);
-    token.trim();
-    if (token.length() > 0) {
-      list.push_back(token);
-    }
-    if (comma < 0) break;
-    start = comma + 1;
-  }
-  return list;
-}
+void removeBookFromROM(const char* uid) { removeNVSIndexedKey(bookPrefs, uid); }
+std::vector<String> getAllROMBookUIDs() { return getNVSIndexedKeys(bookPrefs); }
 
 // Validates that a GPIO number is safe and exposed on ESP32 for limit-switch input
 bool isSafeEsp32SwitchPin(uint8_t pin) {
-  if (pin > 39) return false;
-  if (pin == 0 || pin == 1 || pin == 3) return false;                 // BOOT, TX0, RX0
-  if (pin >= 6 && pin <= 11) return false;                            // Internal SPI flash
-  if (pin == 20 || pin == 24 || (pin >= 28 && pin <= 31)) return false; // Unexposed pads
-  if (pin == 37 || pin == 38) return false;                           // Unexposed pads
-  if (pin == RST_PIN || pin == SS_PIN) return false;                  // RC522 control
-  if (pin == 18 || pin == 19 || pin == 23) return false;              // VSPI bus
-  if (pin == 21 || pin == 22) return false;                           // I2C LCD bus
-  if (pin == BUZZER_PIN || pin == RED_LED_PIN || pin == GREEN_LED_PIN) return false;
-  if (pin == LED_STRIP_PIN) return false;                             // WS2812B DIN
+  if (pin > 39 || pin == 0 || pin == 1 || pin == 3 || (pin >= 6 && pin <= 11)) return false;
+  if (pin == 20 || pin == 24 || (pin >= 28 && pin <= 31) || pin == 37 || pin == 38) return false;
+  if (pin == RST_PIN || pin == SS_PIN || pin == 18 || pin == 19 || pin == 23 || pin == 21 || pin == 22) return false;
+  if (pin == BUZZER_PIN || pin == RED_LED_PIN || pin == GREEN_LED_PIN || pin == LED_STRIP_PIN) return false;
   return true;
 }
 
-// Retrieve switch config entry from persistent ROM (Preferences NVS namespace "switches")
+// Retrieve/store/remove switch config entries in persistent ROM ("switches")
 bool getSwitchFromROM(const char* docId, SwitchConfigEntry& outEntry) {
-  if (!docId || docId[0] == '\0') return false;
-  String cleanId = String(docId);
-  cleanId.trim();
-  cleanId.toUpperCase();
-
-  String val = "";
-  bool found = false;
-  xSemaphoreTake(nvsMutex, portMAX_DELAY);
-  if (switchPrefs.isKey(cleanId.c_str())) {
-    val = switchPrefs.getString(cleanId.c_str(), "");
-    found = (val.length() > 0);
-  }
-  xSemaphoreGive(nvsMutex);
-
-  if (!found) return false;
-
-  // Format: id|pin|hasInternalPullup|shelf|rack|slot|active|bookUID
-  int p[7];
-  int from = 0;
-  for (int i = 0; i < 7; i++) {
-    p[i] = val.indexOf('|', from);
-    if (p[i] < 0) return false;
-    from = p[i] + 1;
-  }
-
+  String cleanId, val = readNVSString(switchPrefs, docId, cleanId);
+  if (val.length() == 0) return false;
+  int p[7], from = 0;
+  for (int i = 0; i < 7; i++) { p[i] = val.indexOf('|', from); if (p[i] < 0) return false; from = p[i] + 1; }
   outEntry.docId = cleanId;
   outEntry.id = (uint8_t)val.substring(0, p[0]).toInt();
   outEntry.pin = (uint8_t)val.substring(p[0] + 1, p[1]).toInt();
-  String puStr = val.substring(p[1] + 1, p[2]);
-  puStr.trim();
-  outEntry.hasInternalPullup = (puStr == "1" || puStr == "true");
-  if (outEntry.pin == 34 || outEntry.pin == 35 || outEntry.pin == 36 || outEntry.pin == 39) {
-    outEntry.hasInternalPullup = false; // Input-only pins have NO internal pull-up
-  }
+  String pu = val.substring(p[1] + 1, p[2]); pu.trim();
+  outEntry.hasInternalPullup = (pu == "1" || pu == "true") && !isInputOnlyNoPullupPin(outEntry.pin);
   outEntry.shelf = (uint8_t)val.substring(p[2] + 1, p[3]).toInt();
   outEntry.rack  = (uint8_t)val.substring(p[3] + 1, p[4]).toInt();
   outEntry.slot  = (uint8_t)val.substring(p[4] + 1, p[5]).toInt();
-  String actStr = val.substring(p[5] + 1, p[6]);
-  actStr.trim();
-  outEntry.active = (actStr == "1" || actStr == "true");
-  outEntry.bookUID = val.substring(p[6] + 1);
-  outEntry.bookUID.trim();
-  outEntry.bookUID.toUpperCase();
+  String act = val.substring(p[5] + 1, p[6]); act.trim();
+  outEntry.active = (act == "1" || act == "true");
+  outEntry.bookUID = val.substring(p[6] + 1); outEntry.bookUID.trim(); outEntry.bookUID.toUpperCase();
   return true;
 }
 
-// Stores or updates a switch configuration entry in persistent ROM ("switches")
 void saveSwitchToROM(const SwitchConfigEntry& entry) {
   if (entry.docId.length() == 0) return;
-  String cleanId = entry.docId;
-  cleanId.trim();
-  cleanId.toUpperCase();
-  String cleanBook = entry.bookUID;
-  cleanBook.trim();
-  cleanBook.toUpperCase();
-  bool effectivePullup = entry.hasInternalPullup &&
-                         !(entry.pin == 34 || entry.pin == 35 || entry.pin == 36 || entry.pin == 39);
-
-  String val = String(entry.id) + "|" + String(entry.pin) + "|" + (effectivePullup ? "1" : "0") + "|" +
-               String(entry.shelf) + "|" + String(entry.rack) + "|" + String(entry.slot) + "|" +
-               (entry.active ? "1" : "0") + "|" + cleanBook;
-
-  xSemaphoreTake(nvsMutex, portMAX_DELAY);
-  switchPrefs.putString(cleanId.c_str(), val);
-  String ids = switchPrefs.getString("__uids__", "");
-  bool exists = false;
-  int start = 0;
-  while (start < ids.length()) {
-    int comma = ids.indexOf(',', start);
-    String token = (comma >= 0) ? ids.substring(start, comma) : ids.substring(start);
-    token.trim();
-    if (token == cleanId) {
-      exists = true;
-      break;
-    }
-    if (comma < 0) break;
-    start = comma + 1;
-  }
-  if (!exists) {
-    if (ids.length() > 0) ids += ",";
-    ids += cleanId;
-    switchPrefs.putString("__uids__", ids);
-  }
-  xSemaphoreGive(nvsMutex);
+  String cleanId = entry.docId; cleanId.trim(); cleanId.toUpperCase();
+  saveNVSIndexedKey(switchPrefs, cleanId, formatSwitchNVSValue(entry));
 }
 
-// Removes a switch configuration entry from persistent ROM ("switches")
-void removeSwitchFromROM(const char* docId) {
-  if (!docId || docId[0] == '\0') return;
-  String cleanId = String(docId);
-  cleanId.trim();
-  cleanId.toUpperCase();
-
-  xSemaphoreTake(nvsMutex, portMAX_DELAY);
-  switchPrefs.remove(cleanId.c_str());
-  String ids = switchPrefs.getString("__uids__", "");
-  if (ids.length() > 0) {
-    String newIds = "";
-    int start = 0;
-    while (start < ids.length()) {
-      int comma = ids.indexOf(',', start);
-      String token = (comma >= 0) ? ids.substring(start, comma) : ids.substring(start);
-      token.trim();
-      if (token.length() > 0 && token != cleanId) {
-        if (newIds.length() > 0) newIds += ",";
-        newIds += token;
-      }
-      if (comma < 0) break;
-      start = comma + 1;
-    }
-    switchPrefs.putString("__uids__", newIds);
-  }
-  xSemaphoreGive(nvsMutex);
-}
-
-// Reads all switch doc IDs currently indexed in persistent ROM ("switches")
-std::vector<String> getAllROMSwitchIDs() {
-  std::vector<String> list;
-  xSemaphoreTake(nvsMutex, portMAX_DELAY);
-  String ids = switchPrefs.getString("__uids__", "");
-  xSemaphoreGive(nvsMutex);
-  int start = 0;
-  while (start < ids.length()) {
-    int comma = ids.indexOf(',', start);
-    String token = (comma >= 0) ? ids.substring(start, comma) : ids.substring(start);
-    token.trim();
-    if (token.length() > 0) {
-      list.push_back(token);
-    }
-    if (comma < 0) break;
-    start = comma + 1;
-  }
-  return list;
-}
+void removeSwitchFromROM(const char* docId) { removeNVSIndexedKey(switchPrefs, docId); }
+std::vector<String> getAllROMSwitchIDs() { return getNVSIndexedKeys(switchPrefs); }
 
 // Builds SwitchConfigEntry vector from DEFAULT_LIMIT_SWITCHES[] in include/shelf_mapping.h
 std::vector<SwitchConfigEntry> getDefaultSwitchEntries() {
@@ -4428,10 +3250,7 @@ void seedDefaultSwitchesToROM() {
   String newIds = "";
   for (size_t i = 0; i < defaults.size(); i++) {
     const SwitchConfigEntry& e = defaults[i];
-    String val = String(e.id) + "|" + String(e.pin) + "|" + (e.hasInternalPullup ? "1" : "0") + "|" +
-                 String(e.shelf) + "|" + String(e.rack) + "|" + String(e.slot) + "|" +
-                 (e.active ? "1" : "0") + "|" + e.bookUID;
-    switchPrefs.putString(e.docId.c_str(), val);
+    switchPrefs.putString(e.docId.c_str(), formatSwitchNVSValue(e));
     if (newIds.length() > 0) newIds += ",";
     newIds += e.docId;
   }
@@ -4956,371 +3775,121 @@ bool runLimitSwitchesTest(String& summaryOut) {
   return true;
 }
 
-// Inspects and logs all student records and books currently stored in persistent ROM (NVS)
-void printROMCacheSummary() {
+// Shared ROM dump section printers (reused by rom, roms, romb, romsw, all)
+static void printROMStudentsSection(const char* hdr, const char* indent) {
   std::vector<String> uids = getAllROMUIDs();
-  Serial.println(F("==================================================="));
-  Serial.print(F("[ROM-CACHE] Registered Student Cards in ROM (Total: "));
-  Serial.print(uids.size());
-  Serial.println(F("):"));
+  Serial.printf("%s Total Registered Students: %u\n", hdr, (unsigned)uids.size());
+  if (uids.empty()) { Serial.printf("%s(No student records in ROM)\n", indent); return; }
   for (size_t i = 0; i < uids.size(); i++) {
     StudentRecord rec;
-    if (getStudentFromROM(uids[i].c_str(), rec)) {
-      Serial.print(F("            ["));
-      Serial.print(i + 1);
-      Serial.print(F("] UID: "));
-      Serial.print(uids[i]);
-      Serial.print(F(" | Name: \""));
-      Serial.print(rec.name);
-      Serial.print(F("\" | Status: "));
-      Serial.println(rec.active ? F("ACTIVE") : F("SUSPENDED"));
-    }
+    if (getStudentFromROM(uids[i].c_str(), rec))
+      Serial.printf("%s[%u] UID: %s | Name: \"%s\" | Status: %s\n", indent, (unsigned)(i + 1), uids[i].c_str(), rec.name, rec.active ? "ACTIVE" : "SUSPENDED");
+    else
+      Serial.printf("%s[%u] UID: %s | Error reading record\n", indent, (unsigned)(i + 1), uids[i].c_str());
   }
-  if (uids.empty()) {
-    Serial.println(F("            (No student cards cached in ROM yet)"));
-  }
+}
 
+static void printROMBooksSection(const char* hdr, const char* indent, bool showSwitch) {
   std::vector<String> bookUids = getAllROMBookUIDs();
-  Serial.println(F("---------------------------------------------------"));
-  Serial.print(F("[ROM-CACHE] Registered Book Tags in ROM (Total: "));
-  Serial.print(bookUids.size());
-  Serial.println(F("):"));
+  Serial.printf("%s Total Registered Books: %u\n", hdr, (unsigned)bookUids.size());
+  if (bookUids.empty()) { Serial.printf("%s(No book records in ROM)\n", indent); return; }
   for (size_t i = 0; i < bookUids.size(); i++) {
     BookRecord bRec;
-    if (getBookFromROM(bookUids[i].c_str(), bRec)) {
-      Serial.print(F("            ["));
-      Serial.print(i + 1);
-      Serial.print(F("] UID: "));
-      Serial.print(bookUids[i]);
-      Serial.print(F(" | Title: \""));
-      Serial.print(bRec.title);
-      Serial.print(F("\" | Shelf: "));
-      Serial.print(bRec.shelf);
-      Serial.print(F(" | Rack: "));
-      Serial.print(bRec.rack);
-      Serial.print(F(" | Status: "));
-      Serial.println(bRec.active ? F("ACTIVE") : F("SUSPENDED"));
+    if (!getBookFromROM(bookUids[i].c_str(), bRec)) {
+      Serial.printf("%s[%u] UID: %s | Error reading book record\n", indent, (unsigned)(i + 1), bookUids[i].c_str());
+      continue;
     }
+    Serial.printf("%s[%u] UID: %s | Title: \"%s\" | S%u R%u", indent, (unsigned)(i + 1), bookUids[i].c_str(), bRec.title, bRec.shelf, bRec.rack);
+    if (showSwitch) {
+      int swIdx = findLimitSwitchForBook(bookUids[i].c_str());
+      if (swIdx >= 0) Serial.printf(" | SW#%u(G%u:%s)", limitSwitches[swIdx].id, limitSwitches[swIdx].pin, limitSwitches[swIdx].present ? "PRESENT" : "EMPTY");
+    }
+    Serial.printf(" | Status: %s\n", bRec.active ? "ACTIVE" : "SUSPENDED");
   }
-  if (bookUids.empty()) {
-    Serial.println(F("            (No book tags cached in ROM yet)"));
-  }
+}
 
+static void printROMSwitchesSection(const char* hdr, const char* indent, bool verbose) {
   std::vector<String> swIds = getAllROMSwitchIDs();
-  Serial.println(F("---------------------------------------------------"));
-  Serial.print(F("[ROM-CACHE] Switch Connections in ROM (Total: "));
-  Serial.print(swIds.size());
-  Serial.println(F("):"));
+  Serial.printf("%s Total Cached Switches: %u\n", hdr, (unsigned)swIds.size());
+  if (swIds.empty()) { Serial.printf("%s(No switch records in ROM — defaults seed on init)\n", indent); return; }
   for (size_t i = 0; i < swIds.size(); i++) {
     SwitchConfigEntry e;
-    if (getSwitchFromROM(swIds[i].c_str(), e)) {
-      Serial.print(F("            ["));
-      Serial.print(i + 1);
-      Serial.print(F("] "));
-      Serial.print(e.docId);
-      Serial.print(F(" | GPIO "));
-      Serial.print(e.pin);
-      Serial.print(e.hasInternalPullup ? F(" (INPUT_PULLUP)") : F(" (INPUT+10k)"));
-      Serial.print(F(" | S"));
-      Serial.print(e.shelf);
-      Serial.print(F(" R"));
-      Serial.print(e.rack);
-      Serial.print(F(" Slot "));
-      Serial.print(e.slot);
-      Serial.print(F(" | Status: "));
-      Serial.println(e.active ? F("ACTIVE") : F("DISABLED"));
+    if (!getSwitchFromROM(swIds[i].c_str(), e)) {
+      Serial.printf("%s[%u] %s | Error reading switch record\n", indent, (unsigned)(i + 1), swIds[i].c_str());
+      continue;
     }
+    Serial.printf("%s[%u] %s", indent, (unsigned)(i + 1), e.docId.c_str());
+    if (verbose) Serial.printf(" (ID:%u)", e.id);
+    Serial.printf(" | GPIO %u (%s) | S%u R%u Slot %u", e.pin, e.hasInternalPullup ? "INPUT_PULLUP" : "INPUT+10k", e.shelf, e.rack, e.slot);
+    if (e.bookUID.length() > 0) Serial.printf(" | Book: %s", e.bookUID.c_str());
+    Serial.printf(" | Status: %s\n", e.active ? "ACTIVE" : "DISABLED");
   }
-  if (swIds.empty()) {
-    Serial.println(F("            (No switch config cached in ROM yet — defaults will seed on init)"));
-  }
-  Serial.println(F("==================================================="));
 }
 
-// Dumps student roster cache ("students" namespace) to Serial Monitor
-void dumpROMStudents() {
-  Serial.println();
-  Serial.println(F("==================================================="));
-  Serial.println(F("        STUDENT ROSTER ROM CACHE ('students')      "));
-  Serial.println(F("==================================================="));
-  std::vector<String> uids = getAllROMUIDs();
-  Serial.print(F("[ROM-STUDENTS] Total Registered Students: "));
-  Serial.println(uids.size());
-  if (uids.empty()) {
-    Serial.println(F("               (No student records found in ROM)"));
-  } else {
-    for (size_t i = 0; i < uids.size(); i++) {
-      StudentRecord rec;
-      if (getStudentFromROM(uids[i].c_str(), rec)) {
-        Serial.print(F("  ["));
-        Serial.print(i + 1);
-        Serial.print(F("] UID: "));
-        Serial.print(uids[i]);
-        Serial.print(F(" | Name: \""));
-        Serial.print(rec.name);
-        Serial.print(F("\" | Status: "));
-        Serial.println(rec.active ? F("ACTIVE") : F("SUSPENDED"));
-      } else {
-        Serial.print(F("  ["));
-        Serial.print(i + 1);
-        Serial.print(F("] UID: "));
-        Serial.print(uids[i]);
-        Serial.println(F(" | Error reading record"));
-      }
-    }
-  }
-  Serial.println(F("==================================================="));
-  Serial.println();
-}
-
-// Dumps book catalog cache ("books" namespace) to Serial Monitor
-void dumpROMBooks() {
-  Serial.println();
-  Serial.println(F("==================================================="));
-  Serial.println(F("         BOOK CATALOG ROM CACHE ('books')          "));
-  Serial.println(F("==================================================="));
-  std::vector<String> bookUids = getAllROMBookUIDs();
-  Serial.print(F("[ROM-BOOKS] Total Registered Books: "));
-  Serial.println(bookUids.size());
-  if (bookUids.empty()) {
-    Serial.println(F("             (No book records found in ROM)"));
-  } else {
-    for (size_t i = 0; i < bookUids.size(); i++) {
-      BookRecord bRec;
-      if (getBookFromROM(bookUids[i].c_str(), bRec)) {
-        Serial.print(F("  ["));
-        Serial.print(i + 1);
-        Serial.print(F("] UID: "));
-        Serial.print(bookUids[i]);
-        Serial.print(F(" | Title: \""));
-        Serial.print(bRec.title);
-        Serial.print(F("\" | Shelf: "));
-        Serial.print(bRec.shelf);
-        Serial.print(F(" | Rack: "));
-        Serial.print(bRec.rack);
-        int swIdx = findLimitSwitchForBook(bookUids[i].c_str());
-        if (swIdx >= 0) {
-          Serial.print(F(" | SW#"));
-          Serial.print(limitSwitches[swIdx].id);
-          Serial.print(F("(G"));
-          Serial.print(limitSwitches[swIdx].pin);
-          Serial.print(limitSwitches[swIdx].present ? F(":PRESENT") : F(":EMPTY"));
-          Serial.print(F(")"));
-        }
-        Serial.print(F(" | Status: "));
-        Serial.println(bRec.active ? F("ACTIVE") : F("SUSPENDED"));
-      } else {
-        Serial.print(F("  ["));
-        Serial.print(i + 1);
-        Serial.print(F("] UID: "));
-        Serial.print(bookUids[i]);
-        Serial.println(F(" | Error reading book record"));
-      }
-    }
-  }
-  Serial.println(F("==================================================="));
-  Serial.println();
-}
-
-// Dumps switch configuration cache ("switches" namespace) to Serial Monitor
-void dumpROMSwitches() {
-  Serial.println();
-  Serial.println(F("==================================================="));
-  Serial.println(F("      SWITCH CONNECTIONS ROM CACHE ('switches')    "));
-  Serial.println(F("==================================================="));
-  std::vector<String> swIds = getAllROMSwitchIDs();
-  Serial.print(F("[ROM-SWITCHES] Total Cached Switches: "));
-  Serial.println(swIds.size());
-  if (swIds.empty()) {
-    Serial.println(F("               (No switch records found in ROM)"));
-  } else {
-    for (size_t i = 0; i < swIds.size(); i++) {
-      SwitchConfigEntry e;
-      if (getSwitchFromROM(swIds[i].c_str(), e)) {
-        Serial.print(F("  [")); Serial.print(i + 1); Serial.print(F("] "));
-        Serial.print(e.docId);
-        Serial.print(F(" (ID:")); Serial.print(e.id);
-        Serial.print(F(") | GPIO: ")); Serial.print(e.pin);
-        Serial.print(e.hasInternalPullup ? F(" (INPUT_PULLUP)") : F(" (INPUT+10k)"));
-        Serial.print(F(" | S")); Serial.print(e.shelf);
-        Serial.print(F(" R")); Serial.print(e.rack);
-        Serial.print(F(" Slot ")); Serial.print(e.slot);
-        if (e.bookUID.length() > 0) {
-          Serial.print(F(" | PinnedBook: ")); Serial.print(e.bookUID);
-        }
-        Serial.print(F(" | Status: "));
-        Serial.println(e.active ? F("ACTIVE") : F("DISABLED"));
-      } else {
-        Serial.print(F("  [")); Serial.print(i + 1); Serial.print(F("] "));
-        Serial.print(swIds[i]);
-        Serial.println(F(" | Error reading switch record"));
-      }
-    }
-  }
-  Serial.println(F("==================================================="));
-  Serial.println();
-}
-
-// Dumps all persistent ROM data (Student Roster, Book Catalog, Switches & Offline Logs) to Serial Monitor
-void dumpAllROMData() {
-  Serial.println();
-  Serial.println(F("==================================================="));
-  Serial.println(F("              ESP32 ROM (NVS) DATA DUMP            "));
-  Serial.println(F("==================================================="));
-
-  // 1. Student Roster Cache ("students" namespace)
-  std::vector<String> uids = getAllROMUIDs();
-  Serial.print(F("[ROM-STUDENTS] Total Registered Students: "));
-  Serial.println(uids.size());
-  if (uids.empty()) {
-    Serial.println(F("               (No student records found in ROM)"));
-  } else {
-    for (size_t i = 0; i < uids.size(); i++) {
-      StudentRecord rec;
-      if (getStudentFromROM(uids[i].c_str(), rec)) {
-        Serial.print(F("  ["));
-        Serial.print(i + 1);
-        Serial.print(F("] UID: "));
-        Serial.print(uids[i]);
-        Serial.print(F(" | Name: \""));
-        Serial.print(rec.name);
-        Serial.print(F("\" | Status: "));
-        Serial.println(rec.active ? F("ACTIVE") : F("SUSPENDED"));
-      } else {
-        Serial.print(F("  ["));
-        Serial.print(i + 1);
-        Serial.print(F("] UID: "));
-        Serial.print(uids[i]);
-        Serial.println(F(" | Error reading record"));
-      }
-    }
-  }
-  Serial.println(F("---------------------------------------------------"));
-
-  // 2. Book Catalog Cache ("books" namespace)
-  std::vector<String> bookUids = getAllROMBookUIDs();
-  Serial.print(F("[ROM-BOOKS] Total Registered Books: "));
-  Serial.println(bookUids.size());
-  if (bookUids.empty()) {
-    Serial.println(F("             (No book records found in ROM)"));
-  } else {
-    for (size_t i = 0; i < bookUids.size(); i++) {
-      BookRecord bRec;
-      if (getBookFromROM(bookUids[i].c_str(), bRec)) {
-        Serial.print(F("  ["));
-        Serial.print(i + 1);
-        Serial.print(F("] UID: "));
-        Serial.print(bookUids[i]);
-        Serial.print(F(" | Title: \""));
-        Serial.print(bRec.title);
-        Serial.print(F("\" | Shelf: "));
-        Serial.print(bRec.shelf);
-        Serial.print(F(" | Rack: "));
-        Serial.print(bRec.rack);
-        int swIdx = findLimitSwitchForBook(bookUids[i].c_str());
-        if (swIdx >= 0) {
-          Serial.print(F(" | SW#"));
-          Serial.print(limitSwitches[swIdx].id);
-          Serial.print(F("(G"));
-          Serial.print(limitSwitches[swIdx].pin);
-          Serial.print(limitSwitches[swIdx].present ? F(":PRESENT") : F(":EMPTY"));
-          Serial.print(F(")"));
-        }
-        Serial.print(F(" | Status: "));
-        Serial.println(bRec.active ? F("ACTIVE") : F("SUSPENDED"));
-      } else {
-        Serial.print(F("  ["));
-        Serial.print(i + 1);
-        Serial.print(F("] UID: "));
-        Serial.print(bookUids[i]);
-        Serial.println(F(" | Error reading book record"));
-      }
-    }
-  }
-  Serial.println(F("---------------------------------------------------"));
-
-  // 3. Switch Connections Cache ("switches" namespace)
-  std::vector<String> swIds = getAllROMSwitchIDs();
-  Serial.print(F("[ROM-SWITCHES] Total Cached Switches: "));
-  Serial.println(swIds.size());
-  if (swIds.empty()) {
-    Serial.println(F("               (No switch records found in ROM)"));
-  } else {
-    for (size_t i = 0; i < swIds.size(); i++) {
-      SwitchConfigEntry e;
-      if (getSwitchFromROM(swIds[i].c_str(), e)) {
-        Serial.print(F("  [")); Serial.print(i + 1); Serial.print(F("] "));
-        Serial.print(e.docId);
-        Serial.print(F(" | GPIO ")); Serial.print(e.pin);
-        Serial.print(e.hasInternalPullup ? F(" (INPUT_PULLUP)") : F(" (INPUT+10k)"));
-        Serial.print(F(" | S")); Serial.print(e.shelf);
-        Serial.print(F(" R")); Serial.print(e.rack);
-        Serial.print(F(" Slot ")); Serial.print(e.slot);
-        if (e.bookUID.length() > 0) {
-          Serial.print(F(" | Book: ")); Serial.print(e.bookUID);
-        }
-        Serial.print(F(" | Status: "));
-        Serial.println(e.active ? F("ACTIVE") : F("DISABLED"));
-      }
-    }
-  }
-  Serial.println(F("---------------------------------------------------"));
-
-  // 4. Offline Logs Buffer ("off_logs" namespace)
+static void printROMOfflineLogsSection(const char* hdr, const char* indent) {
   xSemaphoreTake(nvsMutex, portMAX_DELAY);
   uint16_t offCount = offlineLogsPrefs.getUShort("count", 0);
   xSemaphoreGive(nvsMutex);
-  Serial.print(F("[ROM-OFFLINE-LOGS] Total Buffered Offline Logs: "));
-  Serial.println(offCount);
-  if (offCount == 0) {
-    Serial.println(F("                   (No pending offline logs in ROM)"));
-  } else {
-    for (uint16_t i = 0; i < offCount; i++) {
-      String key = "l_" + String(i);
-      FirestoreLogEvent offEvent;
-      xSemaphoreTake(nvsMutex, portMAX_DELAY);
-      size_t readLen = offlineLogsPrefs.getBytes(key.c_str(), &offEvent, sizeof(offEvent));
-      xSemaphoreGive(nvsMutex);
-      if (readLen == sizeof(offEvent)) {
-        Serial.print(F("  [Log #"));
-        Serial.print(i + 1);
-        Serial.print(F("] Doc ID: '"));
-        Serial.print(offEvent.docId);
-        Serial.print(F("' | Event: "));
-        Serial.print(offEvent.eventType);
-        Serial.print(F(" | Student: "));
-        Serial.print(offEvent.studentName);
-        Serial.print(F(" ("));
-        Serial.print(offEvent.studentUID);
-        Serial.print(F(") | Book: \""));
-        Serial.print(offEvent.bookTitle[0] ? offEvent.bookTitle : "N/A");
-        Serial.print(F("\" | Shelf: "));
-        Serial.print(offEvent.shelf);
-        Serial.print(F(" | Rack: "));
-        Serial.print(offEvent.rack);
-        Serial.print(F(" | Time: "));
-        Serial.println(offEvent.timestamp);
-      } else {
-        Serial.print(F("  [Log #"));
-        Serial.print(i + 1);
-        Serial.println(F("] (Corrupted or incomplete entry in ROM)"));
-      }
-    }
+  Serial.printf("%s Total Buffered Offline Logs: %u\n", hdr, (unsigned)offCount);
+  if (offCount == 0) { Serial.printf("%s(No pending offline logs in ROM)\n", indent); return; }
+  for (uint16_t i = 0; i < offCount; i++) {
+    String key = "l_" + String(i);
+    FirestoreLogEvent offEvent;
+    xSemaphoreTake(nvsMutex, portMAX_DELAY);
+    size_t readLen = offlineLogsPrefs.getBytes(key.c_str(), &offEvent, sizeof(offEvent));
+    xSemaphoreGive(nvsMutex);
+    if (readLen == sizeof(offEvent))
+      Serial.printf("%s[Log #%u] Doc: '%s' | %s | %s (%s) | Book: \"%s\" (S%u R%u) | %s\n",
+                    indent, (unsigned)(i + 1), offEvent.docId, offEvent.eventType,
+                    offEvent.studentName, offEvent.studentUID,
+                    offEvent.bookTitle[0] ? offEvent.bookTitle : "N/A",
+                    offEvent.shelf, offEvent.rack, offEvent.timestamp);
+    else
+      Serial.printf("%s[Log #%u] (Corrupted or incomplete entry in ROM)\n", indent, (unsigned)(i + 1));
   }
+}
 
-  // 4. System & Network State Summary
-  Serial.println(F("---------------------------------------------------"));
-  Serial.print(F("[SYSTEM-STATUS] Free Heap RAM: "));
-  Serial.print(ESP.getFreeHeap());
-  Serial.print(F(" bytes | Wi-Fi: "));
-  Serial.print(WiFi.status() == WL_CONNECTED ? F("CONNECTED (") : F("DISCONNECTED"));
-  if (WiFi.status() == WL_CONNECTED) {
-    Serial.print(WiFi.localIP());
-    Serial.print(F(")"));
-  }
-  Serial.println();
+void printROMCacheSummary() {
   Serial.println(F("==================================================="));
-  Serial.println();
+  printROMStudentsSection("[ROM-CACHE]", "            ");
+  Serial.println(F("---------------------------------------------------"));
+  printROMBooksSection("[ROM-CACHE]", "            ", false);
+  Serial.println(F("---------------------------------------------------"));
+  printROMSwitchesSection("[ROM-CACHE]", "            ", false);
+  Serial.println(F("==================================================="));
+}
+
+void dumpROMStudents() {
+  Serial.println(F("\n===================================================\n        STUDENT ROSTER ROM CACHE ('students')      \n==================================================="));
+  printROMStudentsSection("[ROM-STUDENTS]", "  ");
+  Serial.println(F("===================================================\n"));
+}
+
+void dumpROMBooks() {
+  Serial.println(F("\n===================================================\n         BOOK CATALOG ROM CACHE ('books')          \n==================================================="));
+  printROMBooksSection("[ROM-BOOKS]", "  ", true);
+  Serial.println(F("===================================================\n"));
+}
+
+void dumpROMSwitches() {
+  Serial.println(F("\n===================================================\n      SWITCH CONNECTIONS ROM CACHE ('switches')    \n==================================================="));
+  printROMSwitchesSection("[ROM-SWITCHES]", "  ", true);
+  Serial.println(F("===================================================\n"));
+}
+
+void dumpAllROMData() {
+  Serial.println(F("\n===================================================\n              ESP32 ROM (NVS) DATA DUMP            \n==================================================="));
+  printROMStudentsSection("[ROM-STUDENTS]", "  ");
+  Serial.println(F("---------------------------------------------------"));
+  printROMBooksSection("[ROM-BOOKS]", "  ", true);
+  Serial.println(F("---------------------------------------------------"));
+  printROMSwitchesSection("[ROM-SWITCHES]", "  ", false);
+  Serial.println(F("---------------------------------------------------"));
+  printROMOfflineLogsSection("[ROM-OFFLINE-LOGS]", "  ");
+  Serial.println(F("---------------------------------------------------"));
+  Serial.printf("[SYSTEM-STATUS] Free Heap RAM: %lu bytes | Wi-Fi: %s", (unsigned long)ESP.getFreeHeap(), WiFi.status() == WL_CONNECTED ? "CONNECTED (" : "DISCONNECTED");
+  if (WiFi.status() == WL_CONNECTED) Serial.printf("%s)", WiFi.localIP().toString().c_str());
+  Serial.println(F("\n===================================================\n"));
 }
 
 // Clears in-memory session/placement state and turns off LED strip without disturbing LCD
@@ -5336,176 +3905,78 @@ void clearActiveSessionStateOnly() {
   clearLedStrip();
 }
 
-// Erases student records from persistent ROM (leaves books and offline logs intact)
-void clearStudentROMData() {
-  xSemaphoreTake(nvsMutex, portMAX_DELAY);
-  studentPrefs.clear();
-  xSemaphoreGive(nvsMutex);
-  clearActiveSessionStateOnly();
-
-  Serial.println();
-  Serial.println(F("==================================================="));
-  Serial.println(F("[ROM-CLEAR] Student Roster Cache Cleared (Background)!"));
-  Serial.println(F("            - Student roster cache ('students') erased"));
-  Serial.println(F("            - Book catalog and offline logs retained"));
-  Serial.println(F("            - Type 'upts' or 'clrupts' to sync students from Firestore"));
-  Serial.println(F("==================================================="));
-  Serial.println();
-}
-
-// Erases book records from persistent ROM (leaves students and offline logs intact)
-void clearBookROMData() {
-  xSemaphoreTake(nvsMutex, portMAX_DELAY);
-  bookPrefs.clear();
-  xSemaphoreGive(nvsMutex);
-  clearActiveSessionStateOnly();
-  refreshBookSwitchMappings();
-
-  Serial.println();
-  Serial.println(F("==================================================="));
-  Serial.println(F("[ROM-CLEAR] Book Catalog Cache Cleared (Background)!"));
-  Serial.println(F("            - Book catalog cache ('books') erased"));
-  Serial.println(F("            - Student roster and offline logs retained"));
-  Serial.println(F("            - Type 'uptb' or 'clruptb' to sync books from Firestore"));
-  Serial.println(F("==================================================="));
-  Serial.println();
-}
-
-// Erases switch configuration records from persistent ROM (leaves students, books & offline logs intact)
-void clearSwitchROMData() {
+static void clearSwitchesCacheRuntime() {
   xSemaphoreTake(nvsMutex, portMAX_DELAY);
   switchPrefs.clear();
   xSemaphoreGive(nvsMutex);
   portENTER_CRITICAL(&limitSwMux);
   activeLimitSwitchCount = 0;
   portEXIT_CRITICAL(&limitSwMux);
-  refreshBookSwitchMappings();
-
-  Serial.println();
-  Serial.println(F("==================================================="));
-  Serial.println(F("[ROM-CLEAR] Switch Connections Cache Cleared (Background)!"));
-  Serial.println(F("            - Switch connections cache ('switches') erased"));
-  Serial.println(F("            - Student roster, book catalog & offline logs retained"));
-  Serial.println(F("            - Type 'uptsw' or 'clruptsw' to sync 'switches_connection' from Firestore"));
-  Serial.println(F("==================================================="));
-  Serial.println();
 }
 
-// Erases all student records, books, switches, and offline logs from persistent ROM and enters REST mode
-// Zero LCD disruption: runs entirely in the background and logs to Serial only
+void clearStudentROMData() {
+  xSemaphoreTake(nvsMutex, portMAX_DELAY); studentPrefs.clear(); xSemaphoreGive(nvsMutex);
+  clearActiveSessionStateOnly();
+  Serial.println(F("\n[ROM-CLEAR] Student roster cache ('students') cleared. Books, switches & logs retained. Type 'upts'/'clrupts' to sync.\n"));
+}
+
+void clearBookROMData() {
+  xSemaphoreTake(nvsMutex, portMAX_DELAY); bookPrefs.clear(); xSemaphoreGive(nvsMutex);
+  clearActiveSessionStateOnly(); refreshBookSwitchMappings();
+  Serial.println(F("\n[ROM-CLEAR] Book catalog cache ('books') cleared. Students, switches & logs retained. Type 'uptb'/'clruptb' to sync.\n"));
+}
+
+void clearSwitchROMData() {
+  clearSwitchesCacheRuntime(); refreshBookSwitchMappings();
+  Serial.println(F("\n[ROM-CLEAR] Switch connections cache ('switches') cleared. Students, books & logs retained. Type 'uptsw'/'clruptsw' to sync.\n"));
+}
+
 void clearAllROMData() {
   systemRestMode = true;
   xSemaphoreTake(nvsMutex, portMAX_DELAY);
-  studentPrefs.clear();
-  bookPrefs.clear();
-  switchPrefs.clear();
-  offlineLogsPrefs.clear();
+  studentPrefs.clear(); bookPrefs.clear(); switchPrefs.clear(); offlineLogsPrefs.clear();
   xSemaphoreGive(nvsMutex);
-  portENTER_CRITICAL(&limitSwMux);
-  activeLimitSwitchCount = 0;
-  portEXIT_CRITICAL(&limitSwMux);
-  // Clear in-memory session credentials without disturbing the LCD display
-  clearActiveSessionStateOnly();
-  refreshBookSwitchMappings();
-
-  Serial.println();
-  Serial.println(F("==================================================="));
-  Serial.println(F("[ROM-CLEAR] Full Persistent ROM Completely Cleared (Background)!"));
-  Serial.println(F("            - Student roster cache ('students') erased"));
-  Serial.println(F("            - Book catalog cache ('books') erased"));
-  Serial.println(F("            - Switch connections cache ('switches') erased"));
-  Serial.println(F("            - Offline logs buffer ('off_logs') erased"));
-  Serial.println(F("            - System is now in REST MODE."));
-  Serial.println(F("            - LCD display remains untouched (dedicated to user guidance)."));
-  Serial.println(F("            - If a patron taps a card before sync, LCD will alert:"));
-  Serial.println(F("              Line 1: '   ROM Empty    ' | Line 2: 'System Rest Mode'"));
-  Serial.println(F("            - Type 'upt' or 'clrupt' to exit REST mode and sync from Firestore."));
-  Serial.println(F("==================================================="));
-  Serial.println();
+  portENTER_CRITICAL(&limitSwMux); activeLimitSwitchCount = 0; portEXIT_CRITICAL(&limitSwMux);
+  clearActiveSessionStateOnly(); refreshBookSwitchMappings();
+  Serial.println(F("\n[ROM-CLEAR] Full NVS ROM cleared (students, books, switches, off_logs). Entering REST MODE (LCD untouched). Type 'upt'/'clrupt' to exit.\n"));
 }
 
-// Clears student cache & pulls fresh student roster from Firestore without hardware reboot
 void executeCleanResetAndSyncStudents() {
   systemRestMode = false;
-  Serial.println();
-  Serial.println(F("==================================================="));
-  Serial.println(F("[CLRUPTS]   Executing background student erase and fresh Firestore sync..."));
-  xSemaphoreTake(nvsMutex, portMAX_DELAY);
-  studentPrefs.clear();
-  xSemaphoreGive(nvsMutex);
+  Serial.println(F("\n[CLRUPTS]   Clearing student cache & requesting fresh Firestore sync..."));
+  xSemaphoreTake(nvsMutex, portMAX_DELAY); studentPrefs.clear(); xSemaphoreGive(nvsMutex);
   clearActiveSessionStateOnly();
-
-  if (WiFi.status() != WL_CONNECTED) {
-    Serial.println(F("[CLRUPTS]   WARN: Wi-Fi currently disconnected. Sync will begin upon link connect."));
-  }
+  if (WiFi.status() != WL_CONNECTED) Serial.println(F("[CLRUPTS]   WARN: Wi-Fi disconnected. Sync will start on reconnect."));
   triggerCleanSyncStudents = true;
 }
 
-// Clears book cache & pulls fresh book catalog from Firestore without hardware reboot
 void executeCleanResetAndSyncBooks() {
   systemRestMode = false;
-  Serial.println();
-  Serial.println(F("==================================================="));
-  Serial.println(F("[CLRUPTB]   Executing background book erase and fresh Firestore sync..."));
-  xSemaphoreTake(nvsMutex, portMAX_DELAY);
-  bookPrefs.clear();
-  xSemaphoreGive(nvsMutex);
-  clearActiveSessionStateOnly();
-  refreshBookSwitchMappings();
-
-  if (WiFi.status() != WL_CONNECTED) {
-    Serial.println(F("[CLRUPTB]   WARN: Wi-Fi currently disconnected. Sync will begin upon link connect."));
-  }
+  Serial.println(F("\n[CLRUPTB]   Clearing book cache & requesting fresh Firestore sync..."));
+  xSemaphoreTake(nvsMutex, portMAX_DELAY); bookPrefs.clear(); xSemaphoreGive(nvsMutex);
+  clearActiveSessionStateOnly(); refreshBookSwitchMappings();
+  if (WiFi.status() != WL_CONNECTED) Serial.println(F("[CLRUPTB]   WARN: Wi-Fi disconnected. Sync will start on reconnect."));
   triggerCleanSyncBooks = true;
 }
 
-// Clears switch cache & pulls fresh 'switches_connection' from Firestore without hardware reboot
 void executeCleanResetAndSyncSwitches() {
   systemRestMode = false;
-  Serial.println();
-  Serial.println(F("==================================================="));
-  Serial.println(F("[CLRUPTSW]  Executing background switch erase and fresh Firestore sync..."));
-  xSemaphoreTake(nvsMutex, portMAX_DELAY);
-  switchPrefs.clear();
-  xSemaphoreGive(nvsMutex);
-  portENTER_CRITICAL(&limitSwMux);
-  activeLimitSwitchCount = 0;
-  portEXIT_CRITICAL(&limitSwMux);
-  refreshBookSwitchMappings();
-
-  if (WiFi.status() != WL_CONNECTED) {
-    Serial.println(F("[CLRUPTSW]  WARN: Wi-Fi currently disconnected. Sync will begin upon link connect."));
-  }
+  Serial.println(F("\n[CLRUPTSW]  Clearing switch cache & requesting fresh 'switches_connection' sync..."));
+  clearSwitchesCacheRuntime(); refreshBookSwitchMappings();
+  if (WiFi.status() != WL_CONNECTED) Serial.println(F("[CLRUPTSW]  WARN: Wi-Fi disconnected. Sync will start on reconnect."));
   triggerCleanSyncSwitches = true;
 }
 
-// Clears ROM & memory and immediately pulls fresh students, books & switches from Firestore without reboot
-// Zero LCD disruption: runs entirely in the background and logs to Serial only
 void executeCleanResetAndSync() {
   systemRestMode = false;
-  Serial.println();
-  Serial.println(F("==================================================="));
-  Serial.println(F("[CLRUPT]    Executing background ROM erase and fresh Firestore sync (students, books & switches)..."));
+  Serial.println(F("\n[CLRUPT]    Clearing all ROM caches & requesting fresh sync (students, books & switches)..."));
   xSemaphoreTake(nvsMutex, portMAX_DELAY);
-  studentPrefs.clear();
-  bookPrefs.clear();
-  switchPrefs.clear();
-  offlineLogsPrefs.clear();
+  studentPrefs.clear(); bookPrefs.clear(); switchPrefs.clear(); offlineLogsPrefs.clear();
   xSemaphoreGive(nvsMutex);
-  portENTER_CRITICAL(&limitSwMux);
-  activeLimitSwitchCount = 0;
-  portEXIT_CRITICAL(&limitSwMux);
-  // Clear in-memory session credentials without disturbing the LCD display
-  clearActiveSessionStateOnly();
-  refreshBookSwitchMappings();
-
-  if (WiFi.status() != WL_CONNECTED) {
-    Serial.println(F("[CLRUPT]    WARN: Wi-Fi currently disconnected. Sync will begin as soon as link connects."));
-  }
-
-  triggerCleanSyncStudents = true;
-  triggerCleanSyncBooks = true;
-  triggerCleanSyncSwitches = true;
+  portENTER_CRITICAL(&limitSwMux); activeLimitSwitchCount = 0; portEXIT_CRITICAL(&limitSwMux);
+  clearActiveSessionStateOnly(); refreshBookSwitchMappings();
+  if (WiFi.status() != WL_CONNECTED) Serial.println(F("[CLRUPT]    WARN: Wi-Fi disconnected. Sync will start on reconnect."));
+  triggerCleanSyncStudents = true; triggerCleanSyncBooks = true; triggerCleanSyncSwitches = true;
 }
 
 // Captures a detailed snapshot of ROM cache data, memory, and system state
@@ -5634,627 +4105,162 @@ void queueCommandLog(const String& cmd,
   addDashboardLog("COMMAND", "CLI", cmdDashMsg.c_str());
 }
 
-// Periodic 30-second system clock & calendar broadcaster with full details
+// Periodic 30-second system clock & calendar broadcaster
 void printPeriodicFullTime() {
-  struct tm timeinfo;
-  bool timeValid = getLocalTime(&timeinfo, 20);
-
-  Serial.println();
-  Serial.println(F("================================================================================"));
-  Serial.println(F("              ESP32 SYSTEM CLOCK & CALENDAR (30-SECOND UPDATE)                 "));
-  Serial.println(F("================================================================================"));
-
-  if (timeValid) {
-    char dateStr[64];
-    strftime(dateStr, sizeof(dateStr), "%A, %d %B %Y", &timeinfo);
-
-    char time24Str[32];
-    strftime(time24Str, sizeof(time24Str), "%H:%M:%S", &timeinfo);
-
-    char time12Str[32];
-    strftime(time12Str, sizeof(time12Str), "%I:%M:%S %p", &timeinfo);
-
-    char monthStr[32];
-    strftime(monthStr, sizeof(monthStr), "%B", &timeinfo);
-
-    char dayOfWeek[32];
-    strftime(dayOfWeek, sizeof(dayOfWeek), "%A", &timeinfo);
-
-    char isoStr[40];
-    strftime(isoStr, sizeof(isoStr), "%Y-%m-%dT%H:%M:%S+05:30", &timeinfo);
-
-    Serial.print(F("[TIME-30S] Full Date & Time : "));
-    Serial.print(dateStr);
-    Serial.print(F(" | "));
-    Serial.println(time24Str);
-
-    Serial.print(F("           • Day of Week    : "));
-    Serial.println(dayOfWeek);
-
-    Serial.print(F("           • Date (Day)     : "));
-    Serial.println(timeinfo.tm_mday);
-
-    Serial.print(F("           • Month          : "));
-    Serial.print(monthStr);
-    Serial.print(F(" (Month "));
-    Serial.print(timeinfo.tm_mon + 1);
-    Serial.println(F(" of 12)"));
-
-    Serial.print(F("           • Year           : "));
-    Serial.print(timeinfo.tm_year + 1900);
-    Serial.print(F(" (Day "));
-    Serial.print(timeinfo.tm_yday + 1);
-    Serial.println(F(" of Year)"));
-
-    Serial.print(F("           • Time (24-Hour) : "));
-    Serial.print(time24Str);
-    Serial.println(F(" IST"));
-
-    Serial.print(F("           • Time (12-Hour) : "));
-    Serial.print(time12Str);
-    Serial.println(F(" IST"));
-
-    Serial.print(F("           • ISO-8601 Stamp : "));
-    Serial.println(isoStr);
-
-    Serial.println(F("           • Timezone       : Indian Standard Time (IST, UTC+05:30, GMT Offset: +19800s)"));
+  struct tm ti;
+  Serial.println(F("\n================================================================================\n              ESP32 SYSTEM CLOCK & CALENDAR (30-SECOND UPDATE)                 \n================================================================================"));
+  if (getLocalTime(&ti, 20)) {
+    char dateStr[64], t24[32], t12[32], iso[40];
+    strftime(dateStr, sizeof(dateStr), "%A, %d %B %Y", &ti);
+    strftime(t24, sizeof(t24), "%H:%M:%S", &ti);
+    strftime(t12, sizeof(t12), "%I:%M:%S %p", &ti);
+    strftime(iso, sizeof(iso), "%Y-%m-%dT%H:%M:%S+05:30", &ti);
+    Serial.printf("[TIME-30S] %s | %s IST (%s)\n           • ISO-8601: %s | Day %d of year | TZ: IST (UTC+05:30)\n",
+                  dateStr, t24, t12, iso, ti.tm_yday + 1);
   } else {
-    Serial.println(F("[TIME-30S] System Clock     : NTP Synchronization Pending (Connecting to pool.ntp.org)..."));
+    Serial.println(F("[TIME-30S] System Clock     : NTP Synchronization Pending (pool.ntp.org)..."));
   }
-
-  // System Uptime
-  unsigned long totalSec = millis() / 1000;
-  unsigned long days     = totalSec / 86400;
-  unsigned long hours    = (totalSec % 86400) / 3600;
-  unsigned long mins     = (totalSec % 3600) / 60;
-  unsigned long secs     = totalSec % 60;
-
-  Serial.print(F("           • System Uptime  : "));
-  Serial.print(days);
-  Serial.print(F("d "));
-  Serial.print(hours);
-  Serial.print(F("h "));
-  Serial.print(mins);
-  Serial.print(F("m "));
-  Serial.print(secs);
-  Serial.print(F("s ("));
-  Serial.print(millis());
-  Serial.println(F(" ms)"));
-  Serial.println(F("================================================================================"));
-  Serial.println();
+  unsigned long s = millis() / 1000;
+  Serial.printf("           • System Uptime  : %lud %luh %lum %lus (%lu ms)\n================================================================================\n\n",
+                s / 86400, (s % 86400) / 3600, (s % 3600) / 60, s % 60, millis());
 }
 
-// ESP32 Task Manager: Dumps chip overview, dual-core workloads, live FreeRTOS tasks, RAM and ROM
+static const char* taskStateStr(eTaskState st) {
+  switch (st) {
+    case eRunning:   return "RUNNING";
+    case eReady:     return "READY";
+    case eBlocked:   return "BLOCKED";
+    case eSuspended: return "SUSPENDED";
+    case eDeleted:   return "DELETED";
+    default:         return "UNKNOWN";
+  }
+}
+
 void dumpTaskManagerAll() {
-  Serial.println();
-  Serial.println(F("================================================================================"));
-  Serial.println(F("                   SHELFSENSE ESP32 TASK MANAGER & SYSTEM MONITOR               "));
-  Serial.println(F("================================================================================"));
+  unsigned long s = millis() / 1000;
+  Serial.println(F("\n================================================================================\n                   SHELFSENSE ESP32 TASK MANAGER & SYSTEM MONITOR               \n================================================================================"));
+  Serial.printf("[1] HARDWARE: %s (Rev %u) | %u cores @ %lu MHz | SDK %s | Up %lud %luh %lum %lus\n",
+                ESP.getChipModel(), ESP.getChipRevision(), ESP.getChipCores(), (unsigned long)ESP.getCpuFreqMHz(),
+                ESP.getSdkVersion(), s / 86400, (s % 86400) / 3600, (s % 3600) / 60, s % 60);
+  if (WiFi.status() == WL_CONNECTED)
+    Serial.printf("    Wi-Fi: CONNECTED (SSID: \"%s\", IP: %s, RSSI: %d dBm)\n", WiFi.SSID().c_str(), WiFi.localIP().toString().c_str(), WiFi.RSSI());
+  else
+    Serial.printf("    Wi-Fi: DISCONNECTED%s\n", captivePortalRunning ? " [Captive Portal ACTIVE @ http://192.168.4.1]" : "");
 
-  // --- SECTION 1: HARDWARE & SYSTEM ARCHITECTURE ---
-  Serial.println(F("[1] HARDWARE & SYSTEM ARCHITECTURE:"));
-  Serial.print(F("    • Chip Model        : "));
-  Serial.print(ESP.getChipModel());
-  Serial.print(F(" (Revision "));
-  Serial.print(ESP.getChipRevision());
-  Serial.println(F(")"));
-  Serial.print(F("    • CPU Cores         : "));
-  Serial.print(ESP.getChipCores());
-  Serial.print(F(" cores running @ "));
-  Serial.print(ESP.getCpuFreqMHz());
-  Serial.println(F(" MHz"));
-  Serial.print(F("    • SDK / IDF Version : "));
-  Serial.println(ESP.getSdkVersion());
-
-  unsigned long totalSec = millis() / 1000;
-  unsigned long days     = totalSec / 86400;
-  unsigned long hours    = (totalSec % 86400) / 3600;
-  unsigned long mins     = (totalSec % 3600) / 60;
-  unsigned long secs     = totalSec % 60;
-  Serial.print(F("    • System Uptime     : "));
-  Serial.print(days); Serial.print(F("d "));
-  Serial.print(hours); Serial.print(F("h "));
-  Serial.print(mins); Serial.print(F("m "));
-  Serial.print(secs); Serial.println(F("s"));
-  Serial.print(F("    • Network Status    : Wi-Fi "));
-  if (WiFi.status() == WL_CONNECTED) {
-    Serial.print(F("CONNECTED (SSID: \""));
-    Serial.print(WiFi.SSID());
-    Serial.print(F("\", IP: "));
-    Serial.print(WiFi.localIP());
-    Serial.print(F(", RSSI: "));
-    Serial.print(WiFi.RSSI());
-    Serial.println(F(" dBm)"));
-  } else {
-    Serial.print(F("DISCONNECTED"));
-    if (captivePortalRunning) {
-      Serial.print(F(" [Captive Portal ACTIVE: \""));
-      Serial.print(PORTAL_AP_NAME);
-      Serial.print(F("\" @ http://192.168.4.1]"));
-    }
-    Serial.println();
-  }
-
-  // --- SECTION 2: DUAL-CORE 0 & CORE 1 WORKLOAD RESPONSIBILITIES ---
-  Serial.println(F("--------------------------------------------------------------------------------"));
-  Serial.println(F("[2] DUAL-CORE TASK WORKLOAD ASSIGNMENTS:"));
-  Serial.println(F("    ► CORE 0 [Cloud, Network & Storage Engine]:"));
-  Serial.println(F("        - Dedicated Task    : 'firestoreTask' (Pinned to Core 0, Priority 1 - LOW BACKGROUND PRIORITY)"));
-  Serial.println(F("        - Cloud Sync        : Periodic 20s diff sync for 'student_names' and 'book_names' (idle only)"));
-  Serial.println(F("        - Logging Services  : Asynchronous Firestore logger ('library_logs' & 'commands-log')"));
-  Serial.println(F("        - Offline Buffer    : Automatic ROM offline log drainer and flusher (every 15s)"));
-  Serial.println(F("        - Network Services  : Wi-Fi reconnect supervisor, NTP clock sync, Firebase Auth"));
-  Serial.println(F("        - System Daemons    : ESP32 TCP/IP stack ('wifi', 'tiT', 'sys_evt')"));
-  Serial.println(F("    ► CORE 1 [Real-Time Sensor & Interactive UI Engine]:"));
-  Serial.println(F("        - Dedicated Task    : 'loopTask' (Pinned to Core 1, Priority 3 - TOP REAL-TIME PRIORITY)"));
-  Serial.println(F("        - RFID Sensing      : RC522 SPI high-frequency polling loop (Zero Latency)"));
-  Serial.println(F("        - Display Actuation : LiquidCrystal I2C 16x2 real-time guidance & animated titles"));
-  Serial.println(F("        - Peripherals       : Buzzer, Red/Green LEDs & 60-LED WS2812B strip"));
-  Serial.println(F("        - Interactive CLI   : Non-blocking Serial Monitor command listener"));
-  Serial.println(F("        - Timers & Security : 18s scan / 18s placement watchdogs, 30s clock, state machine"));
-
-  // --- SECTION 3: FREERTOS ACTIVE TASK MANAGER TABLE ---
-  Serial.println(F("--------------------------------------------------------------------------------"));
-  Serial.println(F("[3] FREERTOS TASK MANAGER TABLE (LIVE TASKS):"));
+  Serial.println(F("[2] DUAL-CORE: Core 0 = firestoreTask (Prio 1: sync, logs, offline flush, NTP) | Core 1 = loopTask (Prio 3: RFID, LCD, LEDs, switches, CLI)"));
+  Serial.println(F("[3] FREERTOS LIVE TASKS:"));
   UBaseType_t numTasks = uxTaskGetNumberOfTasks();
-  TaskStatus_t *pxTaskStatusArray = (TaskStatus_t *)pvPortMalloc(numTasks * sizeof(TaskStatus_t));
-  if (pxTaskStatusArray != NULL) {
-    numTasks = uxTaskGetSystemState(pxTaskStatusArray, numTasks, NULL);
-    Serial.println(F("    Idx | Task Name        | Core Affinity | State     | Priority | Min Stack Free"));
-    Serial.println(F("    ----+------------------+---------------+-----------+----------+---------------"));
+  TaskStatus_t* arr = (TaskStatus_t*)pvPortMalloc(numTasks * sizeof(TaskStatus_t));
+  if (arr != NULL) {
+    numTasks = uxTaskGetSystemState(arr, numTasks, NULL);
+    Serial.println(F("    Idx | Task Name        | Core     | State     | Prio      | Min Stack"));
     for (UBaseType_t i = 0; i < numTasks; i++) {
-      char line[110];
-      const char* stateStr = "UNKNOWN";
-      switch (pxTaskStatusArray[i].eCurrentState) {
-        case eRunning:   stateStr = "RUNNING  "; break;
-        case eReady:     stateStr = "READY    "; break;
-        case eBlocked:   stateStr = "BLOCKED  "; break;
-        case eSuspended: stateStr = "SUSPENDED"; break;
-        case eDeleted:   stateStr = "DELETED  "; break;
-        default: break;
-      }
-      const char* coreStr = "Any Core";
-      if (pxTaskStatusArray[i].xCoreID == 0) coreStr = "Core 0  ";
-      else if (pxTaskStatusArray[i].xCoreID == 1) coreStr = "Core 1  ";
-
-      snprintf(line, sizeof(line), "    %3u | %-16s | %-13s | %-9s | %4u/%-4u | %5u bytes",
-               (unsigned int)pxTaskStatusArray[i].xTaskNumber,
-               pxTaskStatusArray[i].pcTaskName,
-               coreStr,
-               stateStr,
-               (unsigned int)pxTaskStatusArray[i].uxCurrentPriority,
-               (unsigned int)pxTaskStatusArray[i].uxBasePriority,
-               (unsigned int)(pxTaskStatusArray[i].usStackHighWaterMark * sizeof(StackType_t)));
-      Serial.println(line);
+      const char* core = (arr[i].xCoreID == 0) ? "Core 0" : (arr[i].xCoreID == 1 ? "Core 1" : "Any");
+      Serial.printf("    %3u | %-16s | %-8s | %-9s | %4u/%-4u | %5u B\n",
+                    (unsigned)arr[i].xTaskNumber, arr[i].pcTaskName, core, taskStateStr(arr[i].eCurrentState),
+                    (unsigned)arr[i].uxCurrentPriority, (unsigned)arr[i].uxBasePriority,
+                    (unsigned)(arr[i].usStackHighWaterMark * sizeof(StackType_t)));
     }
-    vPortFree(pxTaskStatusArray);
-  } else {
-    Serial.println(F("    (Unable to allocate memory to query FreeRTOS task status)"));
+    vPortFree(arr);
   }
 
-  // --- SECTION 4: RAM (INTERNAL MEMORY) UTILIZATION ---
-  Serial.println(F("--------------------------------------------------------------------------------"));
-  Serial.println(F("[4] RAM (INTERNAL MEMORY) UTILIZATION:"));
-  uint32_t totalHeap = ESP.getHeapSize();
-  uint32_t freeHeap  = ESP.getFreeHeap();
-  uint32_t usedHeap  = totalHeap >= freeHeap ? (totalHeap - freeHeap) : 0;
-  float heapUsagePct = totalHeap > 0 ? ((float)usedHeap * 100.0f / (float)totalHeap) : 0.0f;
-  uint32_t minFree   = ESP.getMinFreeHeap();
-  uint32_t maxAlloc  = ESP.getMaxAllocHeap();
+  uint32_t totalHeap = ESP.getHeapSize(), freeHeap = ESP.getFreeHeap();
+  uint32_t usedHeap = totalHeap >= freeHeap ? (totalHeap - freeHeap) : 0;
+  float pct = totalHeap > 0 ? ((float)usedHeap * 100.0f / (float)totalHeap) : 0.0f;
+  Serial.printf("[4] RAM: Total %lu B (%lu KB) | Used %lu B (%.1f%%) | Free %lu B | MinFree %lu B | MaxBlock %lu B | PSRAM %lu/%lu B\n",
+                (unsigned long)totalHeap, (unsigned long)(totalHeap / 1024), (unsigned long)usedHeap, pct, (unsigned long)freeHeap,
+                (unsigned long)ESP.getMinFreeHeap(), (unsigned long)ESP.getMaxAllocHeap(), (unsigned long)ESP.getFreePsram(), (unsigned long)ESP.getPsramSize());
+  Serial.printf("    Queues: FS=%u/10 | Cmd=%u/10 | State=%s | Mode=%s\n",
+                firestoreQueue ? (unsigned)uxQueueMessagesWaiting(firestoreQueue) : 0,
+                commandLogQueue ? (unsigned)uxQueueMessagesWaiting(commandLogQueue) : 0,
+                getStateName(currentState), systemRestMode ? "REST_MODE" : "NORMAL_STANDBY");
+  if (activeStudentName[0] != '\0')
+    Serial.printf("    Active Patron: %s (UID: %s, Login: %s)\n", activeStudentName, activeStudentUID, activeLoginTime);
 
-  Serial.print(F("    • Total Heap Size   : "));
-  Serial.print(totalHeap);
-  Serial.print(F(" bytes ("));
-  Serial.print(totalHeap / 1024);
-  Serial.println(F(" KB)"));
-
-  Serial.print(F("    • Used Heap RAM     : "));
-  Serial.print(usedHeap);
-  Serial.print(F(" bytes ("));
-  Serial.print(usedHeap / 1024);
-  Serial.print(F(" KB, "));
-  Serial.print(heapUsagePct, 1);
-  Serial.println(F("% used)"));
-
-  Serial.print(F("    • Free Heap RAM     : "));
-  Serial.print(freeHeap);
-  Serial.print(F(" bytes ("));
-  Serial.print(freeHeap / 1024);
-  Serial.println(F(" KB)"));
-
-  Serial.print(F("    • Lowest Free Watermark : "));
-  Serial.print(minFree);
-  Serial.print(F(" bytes ("));
-  Serial.print(minFree / 1024);
-  Serial.println(F(" KB)"));
-
-  Serial.print(F("    • Max Contiguous Block  : "));
-  Serial.print(maxAlloc);
-  Serial.print(F(" bytes ("));
-  Serial.print(maxAlloc / 1024);
-  Serial.println(F(" KB)"));
-
-  if (ESP.getPsramSize() > 0) {
-    Serial.print(F("    • PSRAM Total / Free: "));
-    Serial.print(ESP.getPsramSize());
-    Serial.print(F(" / "));
-    Serial.print(ESP.getFreePsram());
-    Serial.println(F(" bytes"));
-  } else {
-    Serial.println(F("    • PSRAM External RAM: None detected (Using high-speed internal SRAM)"));
-  }
-
-  // Active FreeRTOS Queue Load in RAM
-  UBaseType_t fqWaiting = firestoreQueue != NULL ? uxQueueMessagesWaiting(firestoreQueue) : 0;
-  UBaseType_t cqWaiting = commandLogQueue != NULL ? uxQueueMessagesWaiting(commandLogQueue) : 0;
-  Serial.print(F("    • Queues Waiting in RAM : firestoreQueue: "));
-  Serial.print(fqWaiting);
-  Serial.print(F("/10 | commandLogQueue: "));
-  Serial.print(cqWaiting);
-  Serial.println(F("/10"));
-
-  // In-Memory Active Session Variables
-  Serial.print(F("    • Active State in RAM   : "));
-  Serial.print(getStateName(currentState));
-  Serial.print(F(" | System Mode: "));
-  Serial.println(systemRestMode ? F("REST MODE (Active)") : F("NORMAL STANDBY"));
-  if (activeStudentName[0] != '\0') {
-    Serial.print(F("    • Active Patron in RAM  : "));
-    Serial.print(activeStudentName);
-    Serial.print(F(" (UID: "));
-    Serial.print(activeStudentUID);
-    Serial.print(F(", Login: "));
-    Serial.print(activeLoginTime);
-    Serial.println(F(")"));
-  }
-
-  // --- SECTION 5: ROM (FLASH STORAGE & PERSISTENT NVS) ---
-  Serial.println(F("--------------------------------------------------------------------------------"));
-  Serial.println(F("[5] ROM (FLASH STORAGE & PERSISTENT NVS DATA):"));
-  Serial.print(F("    • Total Flash Size  : "));
-  Serial.print(ESP.getFlashChipSize());
-  Serial.print(F(" bytes ("));
-  Serial.print(ESP.getFlashChipSize() / (1024 * 1024));
-  Serial.println(F(" MB)"));
-
-  Serial.print(F("    • Flash Chip Speed  : "));
-  Serial.print(ESP.getFlashChipSpeed() / 1000000);
-  Serial.print(F(" MHz | Mode: "));
-  FlashMode_t fMode = ESP.getFlashChipMode();
-  Serial.println(fMode == FM_QIO ? F("QIO") : fMode == FM_QOUT ? F("QOUT") : fMode == FM_DIO ? F("DIO") : F("DOUT"));
-
-  Serial.print(F("    • App Firmware Size : "));
-  Serial.print(ESP.getSketchSize());
-  Serial.print(F(" bytes (Free App Space: "));
-  Serial.print(ESP.getFreeSketchSpace());
-  Serial.println(F(" bytes)"));
-
-  // 1. Student Roster in ROM
-  std::vector<String> sUids = getAllROMUIDs();
-  Serial.print(F("    ► Persistent 'students' Namespace: Total Registered: "));
-  Serial.println(sUids.size());
-  if (sUids.empty()) {
-    Serial.println(F("        (No student records stored in ROM)"));
-  } else {
-    for (size_t i = 0; i < sUids.size(); i++) {
-      StudentRecord rec;
-      if (getStudentFromROM(sUids[i].c_str(), rec)) {
-        Serial.print(F("        [")); Serial.print(i + 1); Serial.print(F("] UID: "));
-        Serial.print(sUids[i]);
-        Serial.print(F(" | Name: \"")); Serial.print(rec.name); Serial.print(F("\" | Status: "));
-        Serial.println(rec.active ? F("ACTIVE") : F("SUSPENDED"));
-      }
-    }
-  }
-
-  // 2. Book Catalog in ROM
-  std::vector<String> bUids = getAllROMBookUIDs();
-  Serial.print(F("    ► Persistent 'books' Namespace: Total Registered: "));
-  Serial.println(bUids.size());
-  if (bUids.empty()) {
-    Serial.println(F("        (No book records stored in ROM)"));
-  } else {
-    for (size_t i = 0; i < bUids.size(); i++) {
-      BookRecord bRec;
-      if (getBookFromROM(bUids[i].c_str(), bRec)) {
-        Serial.print(F("        [")); Serial.print(i + 1); Serial.print(F("] UID: "));
-        Serial.print(bUids[i]);
-        Serial.print(F(" | Title: \"")); Serial.print(bRec.title);
-        Serial.print(F("\" | Shelf: ")); Serial.print(bRec.shelf);
-        Serial.print(F(" | Rack: ")); Serial.print(bRec.rack);
-        Serial.print(F(" | Status: "));
-        Serial.println(bRec.active ? F("ACTIVE") : F("SUSPENDED"));
-      }
-    }
-  }
-
-  // 3. Switch Connections Cache in ROM
-  std::vector<String> swIds = getAllROMSwitchIDs();
-  Serial.print(F("    ► Persistent 'switches' Namespace: Total Cached Switches: "));
-  Serial.println(swIds.size());
-  if (swIds.empty()) {
-    Serial.println(F("        (No switch records stored in ROM)"));
-  } else {
-    for (size_t i = 0; i < swIds.size(); i++) {
-      SwitchConfigEntry e;
-      if (getSwitchFromROM(swIds[i].c_str(), e)) {
-        Serial.print(F("        [")); Serial.print(i + 1); Serial.print(F("] "));
-        Serial.print(e.docId);
-        Serial.print(F(" | GPIO ")); Serial.print(e.pin);
-        Serial.print(e.hasInternalPullup ? F(" (PULLUP)") : F(" (INPUT+10k)"));
-        Serial.print(F(" | S")); Serial.print(e.shelf);
-        Serial.print(F(" R")); Serial.print(e.rack);
-        Serial.print(F(" Slot ")); Serial.print(e.slot);
-        Serial.print(F(" | Status: "));
-        Serial.println(e.active ? F("ACTIVE") : F("DISABLED"));
-      }
-    }
-  }
-
-  // 4. Offline Logs Buffer in ROM
-  xSemaphoreTake(nvsMutex, portMAX_DELAY);
-  uint16_t offCount = offlineLogsPrefs.getUShort("count", 0);
-  xSemaphoreGive(nvsMutex);
-  Serial.print(F("    ► Persistent 'off_logs' Namespace: Total Buffered Offline Logs: "));
-  Serial.println(offCount);
-  if (offCount == 0) {
-    Serial.println(F("        (No pending offline logs in ROM)"));
-  } else {
-    for (uint16_t i = 0; i < offCount; i++) {
-      String key = "l_" + String(i);
-      FirestoreLogEvent offEvent;
-      xSemaphoreTake(nvsMutex, portMAX_DELAY);
-      size_t readLen = offlineLogsPrefs.getBytes(key.c_str(), &offEvent, sizeof(offEvent));
-      xSemaphoreGive(nvsMutex);
-      if (readLen == sizeof(offEvent)) {
-        Serial.print(F("        [Log #")); Serial.print(i + 1);
-        Serial.print(F("] Doc ID: '")); Serial.print(offEvent.docId);
-        Serial.print(F("' | Event: ")); Serial.print(offEvent.eventType);
-        Serial.print(F(" | Student: ")); Serial.print(offEvent.studentName);
-        Serial.print(F(" (")); Serial.print(offEvent.studentUID);
-        Serial.print(F(") | Book: \"")); Serial.print(offEvent.bookTitle[0] ? offEvent.bookTitle : "N/A");
-        Serial.print(F("\" | Shelf: ")); Serial.print(offEvent.shelf);
-        Serial.print(F(" | Rack: ")); Serial.print(offEvent.rack);
-        Serial.print(F(" | Time: ")); Serial.println(offEvent.timestamp);
-      }
-    }
-  }
-
-  // 4. Provisioned Wi-Fi Credentials in ROM
-  xSemaphoreTake(nvsMutex, portMAX_DELAY);
-  String provSSID = wifiPrefs.getString("ssid", "");
-  xSemaphoreGive(nvsMutex);
-  Serial.print(F("    ► Persistent 'wifi_cred' Namespace: Provisioned SSID: "));
-  if (provSSID.length() > 0) {
-    Serial.print(F("\""));
-    Serial.print(provSSID);
-    Serial.println(F("\" (ROM NVS)"));
-  } else {
-    Serial.print(F("None stored (using fallback \""));
-    Serial.print(WIFI_SSID);
-    Serial.println(F("\")"));
-  }
-
-  Serial.println(F("================================================================================"));
-  Serial.println();
+  FlashMode_t fm = ESP.getFlashChipMode();
+  Serial.printf("[5] ROM: Flash %lu MB @ %lu MHz (%s) | App %lu B (Free %lu B)\n",
+                (unsigned long)(ESP.getFlashChipSize() / (1024 * 1024)), (unsigned long)(ESP.getFlashChipSpeed() / 1000000),
+                fm == FM_QIO ? "QIO" : fm == FM_QOUT ? "QOUT" : fm == FM_DIO ? "DIO" : "DOUT",
+                (unsigned long)ESP.getSketchSize(), (unsigned long)ESP.getFreeSketchSpace());
+  printROMStudentsSection("    ► 'students':", "        ");
+  printROMBooksSection("    ► 'books':", "        ", false);
+  printROMSwitchesSection("    ► 'switches':", "        ", false);
+  printROMOfflineLogsSection("    ► 'off_logs':", "        ");
+  xSemaphoreTake(nvsMutex, portMAX_DELAY); String provSSID = wifiPrefs.getString("ssid", ""); xSemaphoreGive(nvsMutex);
+  Serial.printf("    ► 'wifi_cred': %s\n================================================================================\n\n",
+                provSSID.length() > 0 ? provSSID.c_str() : "(fallback WIFI_SSID)");
 }
 
-// Displays all currently pending background tasks, timers, sync flags, queues & FreeRTOS tasks (No LCD)
 void dumpPendingTasks(String& summaryOut) {
-  UBaseType_t fqWaiting = (firestoreQueue != NULL) ? uxQueueMessagesWaiting(firestoreQueue) : 0;
-  UBaseType_t cqWaiting = (commandLogQueue != NULL) ? uxQueueMessagesWaiting(commandLogQueue) : 0;
-
-  xSemaphoreTake(nvsMutex, portMAX_DELAY);
-  uint16_t offCount = offlineLogsPrefs.getUShort("count", 0);
-  xSemaphoreGive(nvsMutex);
-
-  size_t cmdBufCount = 0;
+  UBaseType_t fq = firestoreQueue ? uxQueueMessagesWaiting(firestoreQueue) : 0;
+  UBaseType_t cq = commandLogQueue ? uxQueueMessagesWaiting(commandLogQueue) : 0;
+  xSemaphoreTake(nvsMutex, portMAX_DELAY); uint16_t offCount = offlineLogsPrefs.getUShort("count", 0); xSemaphoreGive(nvsMutex);
   std::vector<String> cmdBufList;
-  if (pendingCmdMutex != NULL) xSemaphoreTake(pendingCmdMutex, portMAX_DELAY);
-  cmdBufCount = pendingCommandLogs.size();
-  for (size_t i = 0; i < pendingCommandLogs.size(); i++) {
-    if (pendingCommandLogs[i] != nullptr) {
-      cmdBufList.push_back(pendingCommandLogs[i]->command + " (" + pendingCommandLogs[i]->docId + ")");
-    }
-  }
-  if (pendingCmdMutex != NULL) xSemaphoreGive(pendingCmdMutex);
+  if (pendingCmdMutex) xSemaphoreTake(pendingCmdMutex, portMAX_DELAY);
+  for (auto* it : pendingCommandLogs) if (it) cmdBufList.push_back(it->command + " (" + it->docId + ")");
+  if (pendingCmdMutex) xSemaphoreGive(pendingCmdMutex);
 
-  Serial.println();
-  Serial.println(F("================================================================================"));
-  Serial.println(F("                    SHELFSENSE PENDING TASKS & QUEUES SUMMARY                   "));
-  Serial.println(F("================================================================================"));
-
-  // 1. Active User / Session Timers
-  Serial.println(F("[1] ACTIVE PATRON SESSION & TIMERS:"));
-  Serial.print(F("    • FSM State         : "));
-  Serial.print(getStateName(currentState));
+  Serial.println(F("\n================================================================================\n                    SHELFSENSE PENDING TASKS & QUEUES SUMMARY                   \n================================================================================"));
+  Serial.printf("[1] FSM State: %s", getStateName(currentState));
   if (currentState == WAITING_FOR_BOOK && sessionStartTime > 0) {
-    unsigned long elMs = millis() - sessionStartTime;
-    unsigned long remSec = (elMs < SESSION_TIMEOUT_MS) ? ((SESSION_TIMEOUT_MS - elMs + 999UL) / 1000UL) : 0UL;
-    Serial.print(F(" | Student: \""));
-    Serial.print(activeStudentName);
-    Serial.print(F("\" | Timeout in: "));
-    Serial.print(remSec);
-    Serial.println(F("s"));
-  } else {
-    Serial.println(F(" (No active student-to-book wait timer)"));
-  }
+    unsigned long el = millis() - sessionStartTime;
+    unsigned long rem = (el < SESSION_TIMEOUT_MS) ? ((SESSION_TIMEOUT_MS - el + 999UL) / 1000UL) : 0UL;
+    Serial.printf(" | Student: \"%s\" | Timeout in: %lus\n", activeStudentName, rem);
+  } else Serial.println(F(" (Idle)"));
 
-  Serial.print(F("    • Auto 20s ROM Sync : "));
-  if (!sharedInitialSyncDone) {
-    Serial.println(F("Waiting for initial boot sync to finish"));
-  } else if (systemRestMode) {
-    Serial.println(F("PAUSED (System in REST_MODE after 'clr')"));
-  } else if (WiFi.status() != WL_CONNECTED) {
-    Serial.println(F("PAUSED (Wi-Fi disconnected)"));
-  } else if (currentState != WAITING_FOR_STUDENT) {
-    Serial.println(F("DEFERRED (Patron session active)"));
-  } else {
-    unsigned long elSync = millis() - sharedLastRosterCheckMs;
-    unsigned long remSyncSec = (elSync < 20000UL) ? ((20000UL - elSync + 999UL) / 1000UL) : 0UL;
-    uint32_t nextCycle = sharedPeriodicSyncCycle + 1UL;
-    bool nextHasSw = ((nextCycle % 2UL) == 1UL);
-    Serial.print(F("Cycle #"));
-    Serial.print(nextCycle);
-    Serial.print(nextHasSw ? F(" (All 3: S+B+SW) in ") : F(" (S+B only) in "));
-    Serial.print(remSyncSec);
-    Serial.println(F("s"));
+  Serial.print(F("    Auto 20s Sync: "));
+  if (!sharedInitialSyncDone) Serial.println(F("Waiting for boot sync"));
+  else if (systemRestMode) Serial.println(F("PAUSED (REST_MODE)"));
+  else if (WiFi.status() != WL_CONNECTED) Serial.println(F("PAUSED (Wi-Fi down)"));
+  else if (currentState != WAITING_FOR_STUDENT) Serial.println(F("DEFERRED (Session active)"));
+  else {
+    unsigned long el = millis() - sharedLastRosterCheckMs;
+    unsigned long rem = (el < 20000UL) ? ((20000UL - el + 999UL) / 1000UL) : 0UL;
+    uint32_t nextC = sharedPeriodicSyncCycle + 1UL;
+    Serial.printf("Cycle #%lu (%s) in %lus\n", (unsigned long)nextC, (nextC % 2UL == 1UL) ? "S+B+SW" : "S+B only", rem);
   }
-
-  // 2. Pending Cloud / Sync Flags
-  Serial.println(F("[2] PENDING CLOUD & SYNC TRIGGERS:"));
-  Serial.print(F("    • Initial Boot Sync   : ")); Serial.println(sharedInitialSyncDone ? F("DONE") : F("PENDING"));
-  Serial.print(F("    • Students Sync Flag  : ")); Serial.println(triggerSyncStudents ? F("QUEUED") : F("IDLE"));
-  Serial.print(F("    • Books Sync Flag     : ")); Serial.println(triggerSyncBooks ? F("QUEUED") : F("IDLE"));
-  Serial.print(F("    • Switches Sync Flag  : ")); Serial.println(triggerSyncSwitches ? F("QUEUED") : F("IDLE"));
-  Serial.print(F("    • Clean Students Sync : ")); Serial.println(triggerCleanSyncStudents ? F("QUEUED") : F("IDLE"));
-  Serial.print(F("    • Clean Books Sync    : ")); Serial.println(triggerCleanSyncBooks ? F("QUEUED") : F("IDLE"));
-  Serial.print(F("    • Clean Switches Sync : ")); Serial.println(triggerCleanSyncSwitches ? F("QUEUED") : F("IDLE"));
-  Serial.print(F("    • Post-Round Sync     : ")); Serial.println(triggerPostRoundSync ? F("QUEUED") : F("IDLE"));
-  Serial.print(F("    • Manual Log Flush    : ")); Serial.println(triggerFlushOfflineLogs ? F("QUEUED") : F("IDLE"));
-  Serial.print(F("    • LCD Update Notice   : ")); Serial.println(cloudDataUpdated ? F("PENDING DISPLAY") : F("IDLE"));
-  Serial.print(F("    • Captive Portal AP   : "));
-  if (captivePortalRunning) {
-    Serial.print(F("ACTIVE (Clients attached: "));
-    Serial.print(WiFi.softAPgetStationNum());
-    Serial.println(F(")"));
-  } else if (WiFi.status() != WL_CONNECTED && wifiDisconnectedStartTime > 0) {
-    unsigned long offMs = millis() - wifiDisconnectedStartTime;
-    unsigned long graceRem = (offMs < WIFI_DISCONNECT_GRACE_PERIOD_MS) ? ((WIFI_DISCONNECT_GRACE_PERIOD_MS - offMs) / 1000UL) : 0UL;
-    Serial.print(F("INACTIVE (Wi-Fi grace period: "));
-    Serial.print(graceRem);
-    Serial.println(F("s left)"));
-  } else {
-    Serial.println(F("INACTIVE (Wi-Fi STA connected)"));
+  Serial.printf("[2] Flags: Boot=%s Sync(S/B/SW)=%d/%d/%d Clean(S/B/SW)=%d/%d/%d PostRnd=%d Flush=%d LcdNotice=%d\n",
+                sharedInitialSyncDone ? "DONE" : "PEND", triggerSyncStudents, triggerSyncBooks, triggerSyncSwitches,
+                triggerCleanSyncStudents, triggerCleanSyncBooks, triggerCleanSyncSwitches,
+                triggerPostRoundSync, triggerFlushOfflineLogs, cloudDataUpdated);
+  Serial.printf("    Portal: %s\n", captivePortalRunning ? "ACTIVE" : "INACTIVE");
+  Serial.printf("[3] Queues: FS=%u/10 | Cmd=%u/10 | CmdRetry=%u/10 | OffROM=%u/20\n",
+                (unsigned)fq, (unsigned)cq, (unsigned)cmdBufList.size(), (unsigned)offCount);
+  for (size_t i = 0; i < cmdBufList.size(); i++) Serial.printf("    - Retry #%u: %s\n", (unsigned)(i + 1), cmdBufList[i].c_str());
+  Serial.println(F("[4] LIVE FREERTOS TASKS:"));
+  UBaseType_t n = uxTaskGetNumberOfTasks();
+  TaskStatus_t* arr = (TaskStatus_t*)pvPortMalloc(n * sizeof(TaskStatus_t));
+  if (arr) {
+    n = uxTaskGetSystemState(arr, n, NULL);
+    for (UBaseType_t i = 0; i < n; i++)
+      Serial.printf("    • %s [Core %s | %s | Prio %u | MinStack %u B]\n",
+                    arr[i].pcTaskName, arr[i].xCoreID == 0 ? "0" : (arr[i].xCoreID == 1 ? "1" : "Any"),
+                    taskStateStr(arr[i].eCurrentState), (unsigned)arr[i].uxCurrentPriority,
+                    (unsigned)(arr[i].usStackHighWaterMark * sizeof(StackType_t)));
+    vPortFree(arr);
   }
-
-  // 3. Pending Upload Queues & Offline ROM Logs
-  Serial.println(F("[3] PENDING UPLOAD QUEUES & OFFLINE BUFFERS:"));
-  Serial.print(F("    • RAM firestoreQueue  : ")); Serial.print(fqWaiting); Serial.println(F(" / 10 event(s)"));
-  Serial.print(F("    • RAM commandLogQueue : ")); Serial.print(cqWaiting); Serial.println(F(" / 10 command(s)"));
-  Serial.print(F("    • RAM pendingCmdLogs  : ")); Serial.print(cmdBufCount); Serial.println(F(" / 10 retry item(s)"));
-  for (size_t i = 0; i < cmdBufList.size(); i++) {
-    Serial.print(F("        - Retry #")); Serial.print(i + 1); Serial.print(F(": "));
-    Serial.println(cmdBufList[i]);
-  }
-  Serial.print(F("    • NVS 'off_logs' ROM  : ")); Serial.print(offCount); Serial.println(F(" / 20 buffered log(s)"));
-
-  // 4. Live FreeRTOS Tasks Snapshot
-  Serial.println(F("[4] LIVE FREERTOS OS TASKS:"));
-  UBaseType_t numTasks = uxTaskGetNumberOfTasks();
-  TaskStatus_t* pxTasks = (TaskStatus_t*)pvPortMalloc(numTasks * sizeof(TaskStatus_t));
-  if (pxTasks != NULL) {
-    numTasks = uxTaskGetSystemState(pxTasks, numTasks, NULL);
-    for (UBaseType_t i = 0; i < numTasks; i++) {
-      const char* st = "?";
-      switch (pxTasks[i].eCurrentState) {
-        case eRunning:   st = "RUNNING"; break;
-        case eReady:     st = "READY"; break;
-        case eBlocked:   st = "BLOCKED"; break;
-        case eSuspended: st = "SUSPENDED"; break;
-        case eDeleted:   st = "DELETED"; break;
-        default: break;
-      }
-      Serial.print(F("    • "));
-      Serial.print(pxTasks[i].pcTaskName);
-      Serial.print(F(" [Core "));
-      if (pxTasks[i].xCoreID == 0 || pxTasks[i].xCoreID == 1) Serial.print(pxTasks[i].xCoreID);
-      else Serial.print(F("Any"));
-      Serial.print(F(" | "));
-      Serial.print(st);
-      Serial.print(F(" | Prio "));
-      Serial.print((unsigned int)pxTasks[i].uxCurrentPriority);
-      Serial.print(F(" | MinStack "));
-      Serial.print((unsigned int)(pxTasks[i].usStackHighWaterMark * sizeof(StackType_t)));
-      Serial.println(F(" B]"));
-    }
-    vPortFree(pxTasks);
-  }
-  Serial.println(F("================================================================================"));
-  Serial.println();
-
-  summaryOut = "[PENDING-TASKS] State=" + String(getStateName(currentState)) +
-               " | SyncCycle=" + String(sharedPeriodicSyncCycle) +
-               " | SyncFlags(S/B/SW/Flush)=" + String(triggerSyncStudents ? "1" : "0") + "/" +
-               String(triggerSyncBooks ? "1" : "0") + "/" +
-               String(triggerSyncSwitches ? "1" : "0") + "/" +
-               String(triggerFlushOfflineLogs ? "1" : "0") +
-               " | Queues(FS=" + String(fqWaiting) + ",Cmd=" + String(cqWaiting) +
-               ",CmdBuf=" + String(cmdBufCount) + ",OffROM=" + String(offCount) + ")";
+  Serial.println(F("================================================================================\n"));
+  summaryOut = "[PENDING-TASKS] State=" + String(getStateName(currentState)) + " | SyncCycle=" + String(sharedPeriodicSyncCycle) +
+               " | SyncFlags(S/B/SW/Flush)=" + String(triggerSyncStudents) + "/" + String(triggerSyncBooks) + "/" +
+               String(triggerSyncSwitches) + "/" + String(triggerFlushOfflineLogs) +
+               " | Queues(FS=" + String(fq) + ",Cmd=" + String(cq) + ",CmdBuf=" + String(cmdBufList.size()) + ",OffROM=" + String(offCount) + ")";
 }
 
-// Inspects every individual pending offline ROM log and RAM command retry item (No LCD)
 void dumpPendingLogsDetail(String& summaryOut) {
-  UBaseType_t fqWaiting = (firestoreQueue != NULL) ? uxQueueMessagesWaiting(firestoreQueue) : 0;
-  UBaseType_t cqWaiting = (commandLogQueue != NULL) ? uxQueueMessagesWaiting(commandLogQueue) : 0;
-
-  xSemaphoreTake(nvsMutex, portMAX_DELAY);
-  uint16_t offCount = offlineLogsPrefs.getUShort("count", 0);
-  xSemaphoreGive(nvsMutex);
-
-  size_t cmdBufCount = 0;
+  UBaseType_t fq = firestoreQueue ? uxQueueMessagesWaiting(firestoreQueue) : 0;
+  UBaseType_t cq = commandLogQueue ? uxQueueMessagesWaiting(commandLogQueue) : 0;
+  xSemaphoreTake(nvsMutex, portMAX_DELAY); uint16_t offCount = offlineLogsPrefs.getUShort("count", 0); xSemaphoreGive(nvsMutex);
   std::vector<String> cmdLines;
-  if (pendingCmdMutex != NULL) xSemaphoreTake(pendingCmdMutex, portMAX_DELAY);
-  cmdBufCount = pendingCommandLogs.size();
-  for (size_t i = 0; i < pendingCommandLogs.size(); i++) {
-    if (pendingCommandLogs[i] != nullptr) {
-      cmdLines.push_back("'" + pendingCommandLogs[i]->command + "' (Doc: " + pendingCommandLogs[i]->docId + ", Status: " + pendingCommandLogs[i]->executionStatus + ")");
-    }
-  }
-  if (pendingCmdMutex != NULL) xSemaphoreGive(pendingCmdMutex);
-
+  if (pendingCmdMutex) xSemaphoreTake(pendingCmdMutex, portMAX_DELAY);
+  for (auto* it : pendingCommandLogs) if (it) cmdLines.push_back("'" + it->command + "' (Doc: " + it->docId + ", Status: " + it->executionStatus + ")");
+  if (pendingCmdMutex) xSemaphoreGive(pendingCmdMutex);
+  Serial.printf("\n[PENDING-LOGS] FS=%u/10 | Cmd=%u/10 | CmdRetry=%u | OffROM=%u\n",
+                (unsigned)fq, (unsigned)cq, (unsigned)cmdLines.size(), (unsigned)offCount);
+  for (size_t i = 0; i < cmdLines.size(); i++) Serial.printf("  [Cmd #%u] %s\n", (unsigned)(i + 1), cmdLines[i].c_str());
+  printROMOfflineLogsSection("  [ROM 'off_logs']", "  ");
   Serial.println();
-  Serial.println(F("================================================================================"));
-  Serial.println(F("                 SHELFSENSE PENDING CLOUD & OFFLINE LOGS QUEUE                  "));
-  Serial.println(F("================================================================================"));
-  Serial.print(F("  RAM Queues: firestoreQueue="));
-  Serial.print(fqWaiting);
-  Serial.print(F("/10 | commandLogQueue="));
-  Serial.print(cqWaiting);
-  Serial.println(F("/10"));
-
-  Serial.print(F("  Buffered Retry Command Logs (pendingCommandLogs): "));
-  Serial.println(cmdBufCount);
-  for (size_t i = 0; i < cmdLines.size(); i++) {
-    Serial.print(F("    [Cmd #")); Serial.print(i + 1); Serial.print(F("] "));
-    Serial.println(cmdLines[i]);
-  }
-
-  Serial.print(F("  Persistent Offline Logs in ROM ('off_logs'): "));
-  Serial.println(offCount);
-  if (offCount == 0) {
-    Serial.println(F("    (No pending offline logs stored in NVS ROM)"));
-  } else {
-    for (uint16_t i = 0; i < offCount; i++) {
-      String key = "l_" + String(i);
-      FirestoreLogEvent offEvent;
-      xSemaphoreTake(nvsMutex, portMAX_DELAY);
-      size_t readLen = offlineLogsPrefs.getBytes(key.c_str(), &offEvent, sizeof(offEvent));
-      xSemaphoreGive(nvsMutex);
-      if (readLen == sizeof(offEvent)) {
-        const char* col = resolveLogCollection(offEvent.collectionPath, offEvent.eventType);
-        Serial.print(F("    [ROM #")); Serial.print(i + 1);
-        Serial.print(F("] Doc='")); Serial.print(offEvent.docId);
-        Serial.print(F("' | Col=")); Serial.print(col);
-        Serial.print(F(" | Event=")); Serial.print(offEvent.eventType);
-        Serial.print(F(" | Student=")); Serial.print(offEvent.studentName[0] ? offEvent.studentName : "-");
-        Serial.print(F(" | Book=")); Serial.print(offEvent.bookTitle[0] ? offEvent.bookTitle : "-");
-        Serial.print(F(" (S")); Serial.print(offEvent.shelf);
-        Serial.print(F(" R")); Serial.print(offEvent.rack);
-        Serial.print(F(") | Time=")); Serial.println(offEvent.timestamp);
-      } else {
-        Serial.print(F("    [ROM #")); Serial.print(i + 1);
-        Serial.println(F("] (Stale pre-upgrade entry; will auto-clean on next flush)"));
-      }
-    }
-  }
-  Serial.println(F("================================================================================"));
-  Serial.println();
-
-  summaryOut = "[PENDING-LOGS] OffROM=" + String(offCount) +
-               " | CmdBuf=" + String(cmdBufCount) +
-               " | FSQueue=" + String(fqWaiting) +
-               " | CmdQueue=" + String(cqWaiting);
+  summaryOut = "[PENDING-LOGS] OffROM=" + String(offCount) + " | CmdBuf=" + String(cmdLines.size()) +
+               " | FSQueue=" + String(fq) + " | CmdQueue=" + String(cq);
 }
 
 // Immediately triggers Core 0 to drain offline ROM logs, command retries, and pending syncs (No LCD)
@@ -6326,777 +4332,244 @@ bool triggerManualLogSync(String& summaryOut) {
                ", Firebase=" + String(onlineReady ? "READY" : "OFFLINE");
   return true;
 }
-// First reads ROM, then reads Firestore 'student_names'. If differences exist, updates ROM.
-bool compareAndSyncRoster(bool isBoot, bool &outDiffDetected) {
-  outDiffDetected = false;
-  if (WiFi.status() != WL_CONNECTED || !Firebase.ready()) {
-    return false;
+// Shared Firestore REST document helpers
+static String extractFirestoreDocId(FirebaseJson& docJson) {
+  FirebaseJsonData d;
+  if (!docJson.get(d, "name") || !d.success) return "";
+  String p = d.stringValue;
+  int slash = p.lastIndexOf('/');
+  String id = (slash >= 0) ? p.substring(slash + 1) : p;
+  id.trim(); id.toUpperCase();
+  return id;
+}
+
+static bool parseFirestoreActiveField(FirebaseJson& docJson) {
+  FirebaseJsonData b, s, iVal, raw;
+  if (docJson.get(b, "fields/active/booleanValue") && b.success) {
+    String bs = b.stringValue; bs.trim(); bs.toLowerCase();
+    return !(bs == "false" || bs == "0") && b.boolValue;
   }
-
-  Serial.println(F("[AUTH-SYNC] Reading ROM cache & checking Firestore student_names collection..."));
-
-  // 1. Read current ROM roster
-  std::vector<String> romUIDs = getAllROMUIDs();
-  struct RosterEntry {
-    String uid;
-    String name;
-    bool active;
-  };
-  std::vector<RosterEntry> romList;
-  for (size_t i = 0; i < romUIDs.size(); i++) {
-    StudentRecord rec;
-    if (getStudentFromROM(romUIDs[i].c_str(), rec)) {
-      RosterEntry e;
-      e.uid = romUIDs[i];
-      e.name = String(rec.name);
-      e.active = rec.active;
-      romList.push_back(e);
-    }
+  if (docJson.get(s, "fields/active/stringValue") && s.success) {
+    String sv = s.stringValue; sv.trim(); sv.toLowerCase();
+    return (sv == "true" || sv == "1");
   }
-
-  // 2. Fetch Firestore student_names collection on Core 0 with pagination support
-  std::vector<RosterEntry> cloudList;
-  String pageToken = "";
-  bool fetchFailed = false;
-
-  fbdo.clear();
-
-  do {
-    if (WiFi.status() != WL_CONNECTED || !Firebase.ready()) {
-      firebaseReadyState = false;
-      fetchFailed = true;
-      break;
-    }
-    Serial.println(F("[AUTH-SYNC] Sending GET collection request to Firestore..."));
-    Serial.printf("[HEAP] Free: %lu | Max Alloc: %lu\n", (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMaxAllocHeap());
-    bool getOk = Firebase.Firestore.listDocuments(&fbdo, FIREBASE_PROJECT_ID, "", FIRESTORE_STUDENTS, 20, pageToken.c_str(), "", "", false);
-    int httpCode = fbdo.httpCode();
-    String payload = "";
-    String errorReason = "";
-
-    if (getOk && httpCode == 200) {
-      payload = fbdo.payload();
-      Serial.print(F("[AUTH-SYNC] Received collection response (HTTP 200). Size: "));
-      Serial.print(payload.length());
-      Serial.println(F(" bytes. Parsing page data..."));
-    } else {
-      errorReason = fbdo.errorReason();
-      Serial.print(F("[AUTH-SYNC] Failed to fetch documents from Firestore. HTTP: "));
-      Serial.print(httpCode);
-      Serial.print(F(" | Error: "));
-      Serial.println(errorReason);
-      fbdo.clear();
-      vTaskDelay(pdMS_TO_TICKS(1000));
-      fetchFailed = true;
-      break;
-    }
-
-    FirebaseJson json;
-    json.setJsonData(payload);
-    fbdo.clear();
-    payload = "";
-
-    // Extract nextPageToken if present
-    FirebaseJsonData nextTokenData;
-    if (json.get(nextTokenData, "nextPageToken") && nextTokenData.success) {
-      pageToken = nextTokenData.stringValue;
-      pageToken.trim();
-    } else {
-      pageToken = "";
-    }
-
-    FirebaseJsonData docsData;
-    json.get(docsData, "documents");
-
-    if (docsData.success && docsData.type == "array") {
-      FirebaseJsonArray arr;
-      docsData.getArray(arr);
-      size_t numDocs = arr.size();
-
-      for (size_t i = 0; i < numDocs; i++) {
-        FirebaseJsonData itemData;
-        arr.get(itemData, i);
-        if (itemData.success) {
-          FirebaseJson docJson;
-          itemData.getJSON(docJson);
-
-          FirebaseJsonData resNameData, nameData;
-          docJson.get(resNameData, "name");
-          docJson.get(nameData, "fields/name/stringValue");
-
-          // Parse active status supporting booleanValue, stringValue ("true"/"false"), integerValue (1/0), and raw active object
-          bool isActive = true;
-          FirebaseJsonData bVal, sVal, iVal, rawActive;
-          if (docJson.get(bVal, "fields/active/booleanValue") && bVal.success) {
-            String bStr = bVal.stringValue;
-            bStr.trim();
-            bStr.toLowerCase();
-            if (bStr == "false" || bStr == "0") {
-              isActive = false;
-            } else {
-              isActive = bVal.boolValue;
-            }
-          } else if (docJson.get(sVal, "fields/active/stringValue") && sVal.success) {
-            String s = sVal.stringValue;
-            s.trim();
-            s.toLowerCase();
-            isActive = (s == "true" || s == "1");
-          } else if (docJson.get(iVal, "fields/active/integerValue") && iVal.success) {
-            isActive = (iVal.intValue != 0);
-          } else if (docJson.get(rawActive, "fields/active") && rawActive.success) {
-            String raw = rawActive.stringValue;
-            raw.trim();
-            raw.toLowerCase();
-            if (raw == "false" || raw == "0" || raw.indexOf("false") >= 0) {
-              isActive = false;
-            }
-          }
-
-          if (resNameData.success && nameData.success) {
-            String fullPath = resNameData.stringValue;
-            int lastSlash = fullPath.lastIndexOf('/');
-            String uid = (lastSlash >= 0) ? fullPath.substring(lastSlash + 1) : fullPath;
-            uid.trim();
-            uid.toUpperCase();
-
-            String studentName = nameData.stringValue;
-            studentName.trim();
-
-            if (uid.length() > 0 && studentName.length() > 0) {
-              RosterEntry e;
-              e.uid = uid;
-              e.name = studentName;
-              e.active = isActive;
-              cloudList.push_back(e);
-            }
-          }
-        }
-      }
-    }
-  } while (pageToken.length() > 0);
-
-  if (fetchFailed) {
-    return false;
+  if (docJson.get(iVal, "fields/active/integerValue") && iVal.success) return (iVal.intValue != 0);
+  if (docJson.get(raw, "fields/active") && raw.success) {
+    String rv = raw.stringValue; rv.trim(); rv.toLowerCase();
+    if (rv == "false" || rv == "0" || rv.indexOf("false") >= 0) return false;
   }
-
-  // 3. Compare romList with cloudList
-  bool diff = false;
-  if (romList.size() != cloudList.size()) {
-    diff = true;
-    Serial.print(F("[AUTH-SYNC] Difference: Student count changed (ROM: "));
-    Serial.print(romList.size());
-    Serial.print(F(", Cloud: "));
-    Serial.print(cloudList.size());
-    Serial.println(F(")"));
-  } else {
-    for (size_t c = 0; c < cloudList.size(); c++) {
-      bool found = false;
-      for (size_t r = 0; r < romList.size(); r++) {
-        if (cloudList[c].uid == romList[r].uid) {
-          found = true;
-          if (cloudList[c].name != romList[r].name) {
-            diff = true;
-            Serial.print(F("[AUTH-SYNC] Difference: Student name changed for UID "));
-            Serial.print(cloudList[c].uid);
-            Serial.print(F(" (\""));
-            Serial.print(romList[r].name);
-            Serial.print(F("\" -> \""));
-            Serial.print(cloudList[c].name);
-            Serial.println(F("\")"));
-          }
-          if (cloudList[c].active != romList[r].active) {
-            diff = true;
-            Serial.print(F("[AUTH-SYNC] Difference: Student active status changed for UID "));
-            Serial.print(cloudList[c].uid);
-            Serial.print(F(" ("));
-            Serial.print(romList[r].active ? F("active") : F("suspended"));
-            Serial.print(F(" -> "));
-            Serial.print(cloudList[c].active ? F("active") : F("suspended"));
-            Serial.println(F(")"));
-          }
-          break;
-        }
-      }
-      if (!found) {
-        diff = true;
-        Serial.print(F("[AUTH-SYNC] Difference: Student UID in cloud not found in ROM: "));
-        Serial.println(cloudList[c].uid);
-        break;
-      }
-      if (diff) break;
-    }
-  }
-
-  if (diff) {
-    Serial.println(F("[AUTH-SYNC] Updating ROM cache with fresh Firestore roster..."));
-    xSemaphoreTake(nvsMutex, portMAX_DELAY);
-    studentPrefs.clear();
-    String newUids = "";
-    for (size_t i = 0; i < cloudList.size(); i++) {
-      String val = cloudList[i].name + "|" + (cloudList[i].active ? "1" : "0");
-      studentPrefs.putString(cloudList[i].uid.c_str(), val);
-      if (newUids.length() > 0) newUids += ",";
-      newUids += cloudList[i].uid;
-      Serial.print(F("[AUTH-SYNC] Cached: \""));
-      Serial.print(cloudList[i].name);
-      Serial.print(F("\" [UID: "));
-      Serial.print(cloudList[i].uid);
-      Serial.print(F(" | Active: "));
-      Serial.print(cloudList[i].active ? F("true") : F("false"));
-      Serial.println(F("]"));
-    }
-    studentPrefs.putString("__uids__", newUids);
-    xSemaphoreGive(nvsMutex);
-    Serial.print(F("[AUTH-SYNC] ROM update complete. Total students cached: "));
-    Serial.println(cloudList.size());
-
-    if (!isBoot) {
-      outDiffDetected = true;
-      Serial.println(F("[AUTH-SYNC] Roster hot-reloaded in NVS (no reboot required)."));
-    }
-  } else {
-    Serial.println(F("[AUTH-SYNC] Periodic 20s check: ROM cache and Firestore match perfectly. No changes."));
-  }
-
   return true;
 }
 
-// Boot-Time Roster Synchronization entry point
-bool syncStudentsFromCloud() {
-  bool unused = false;
-  return compareAndSyncRoster(true /* isBoot */, unused);
+// Fetches all paginated documents from a Firestore collection (Core 0 only)
+static bool fetchFirestoreCollectionDocs(const char* collection, const char* logTag, std::vector<String>& outDocJsons) {
+  outDocJsons.clear();
+  String pageToken = "";
+  fbdo.clear();
+  do {
+    if (WiFi.status() != WL_CONNECTED || !Firebase.ready()) { firebaseReadyState = false; return false; }
+    Serial.printf("[%s] GET Firestore '%s' (Heap: %lu, MaxAlloc: %lu)...\n",
+                  logTag, collection, (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMaxAllocHeap());
+    bool ok = Firebase.Firestore.listDocuments(&fbdo, FIREBASE_PROJECT_ID, "", collection, 20, pageToken.c_str(), "", "", false);
+    int code = fbdo.httpCode();
+    if (!ok || code != 200) {
+      Serial.printf("[%s] Fetch FAILED for '%s'. HTTP: %d | %s\n", logTag, collection, code, fbdo.errorReason().c_str());
+      fbdo.clear();
+      vTaskDelay(pdMS_TO_TICKS(1000));
+      return false;
+    }
+    String payload = fbdo.payload();
+    Serial.printf("[%s] HTTP 200 (%u bytes). Parsing...\n", logTag, (unsigned)payload.length());
+    FirebaseJson json; json.setJsonData(payload);
+    fbdo.clear(); payload = "";
+    FirebaseJsonData nt;
+    pageToken = (json.get(nt, "nextPageToken") && nt.success) ? nt.stringValue : "";
+    pageToken.trim();
+    FirebaseJsonData docsData;
+    json.get(docsData, "documents");
+    if (docsData.success && docsData.type == "array") {
+      FirebaseJsonArray arr; docsData.getArray(arr);
+      for (size_t i = 0; i < arr.size(); i++) {
+        FirebaseJsonData item; arr.get(item, i);
+        if (item.success) outDocJsons.push_back(item.stringValue);
+      }
+    }
+  } while (pageToken.length() > 0);
+  return true;
 }
 
-// Parses a small integer field (e.g. shelf/rack) from a Firestore REST document across candidate field names
 uint8_t parseFirestoreIntField(FirebaseJson& docJson, const char* const* fieldNames, size_t count, uint8_t defaultVal, bool& outFound) {
   outFound = false;
-  FirebaseJsonData fieldData;
+  FirebaseJsonData fd;
   char path[64];
-
+  auto clampU8 = [](long v) { return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v)); };
   for (size_t i = 0; i < count; i++) {
     snprintf(path, sizeof(path), "fields/%s/integerValue", fieldNames[i]);
-    if (docJson.get(fieldData, path) && fieldData.success) {
-      long v = fieldData.intValue;
-      outFound = true;
-      return (uint8_t)((v < 0) ? 0 : (v > 255 ? 255 : v));
-    }
-
+    if (docJson.get(fd, path) && fd.success) { outFound = true; return clampU8(fd.intValue); }
     snprintf(path, sizeof(path), "fields/%s/doubleValue", fieldNames[i]);
-    if (docJson.get(fieldData, path) && fieldData.success) {
-      long v = (long)fieldData.doubleValue;
-      outFound = true;
-      return (uint8_t)((v < 0) ? 0 : (v > 255 ? 255 : v));
-    }
-
+    if (docJson.get(fd, path) && fd.success) { outFound = true; return clampU8((long)fd.doubleValue); }
     snprintf(path, sizeof(path), "fields/%s/stringValue", fieldNames[i]);
-    if (docJson.get(fieldData, path) && fieldData.success) {
-      String s = fieldData.stringValue;
-      s.trim();
-      if (s.length() > 0) {
-        long v = s.toInt();
-        outFound = true;
-        return (uint8_t)((v < 0) ? 0 : (v > 255 ? 255 : v));
-      }
+    if (docJson.get(fd, path) && fd.success) {
+      String s = fd.stringValue; s.trim();
+      if (s.length() > 0) { outFound = true; return clampU8(s.toInt()); }
     }
   }
   return defaultVal;
 }
 
-// Periodic (every 20s) & Boot-Time Book Catalog Synchronization with Diff Detection
-// First reads ROM, then reads Firestore 'book_names'. If differences exist, updates ROM.
-bool compareAndSyncBooks(bool isBoot, bool &outDiffDetected) {
+// Periodic (20s) & Boot-Time Student Roster Sync ('student_names' -> NVS 'students')
+bool compareAndSyncRoster(bool isBoot, bool &outDiffDetected) {
   outDiffDetected = false;
-  if (WiFi.status() != WL_CONNECTED || !Firebase.ready()) {
-    return false;
+  if (WiFi.status() != WL_CONNECTED || !Firebase.ready()) return false;
+  struct RosterEntry { String uid, name; bool active; };
+  std::vector<RosterEntry> romList, cloudList;
+  for (auto& uid : getAllROMUIDs()) {
+    StudentRecord rec;
+    if (getStudentFromROM(uid.c_str(), rec)) romList.push_back({uid, String(rec.name), rec.active});
   }
-
-  Serial.println(F("[BOOK-SYNC] Reading ROM book cache & checking Firestore book_names collection..."));
-
-  // 1. Read current ROM book catalog
-  std::vector<String> romUIDs = getAllROMBookUIDs();
-  struct BookEntry {
-    String uid;
-    String title;
-    uint8_t shelf;
-    uint8_t rack;
-    uint8_t slot;
-    bool active;
-  };
-  std::vector<BookEntry> romList;
-  for (size_t i = 0; i < romUIDs.size(); i++) {
-    BookRecord rec;
-    if (getBookFromROM(romUIDs[i].c_str(), rec)) {
-      BookEntry e;
-      e.uid = romUIDs[i];
-      e.title = String(rec.title);
-      e.shelf = rec.shelf;
-      e.rack = rec.rack;
-      e.slot = rec.slot;
-      e.active = rec.active;
-      romList.push_back(e);
+  std::vector<String> rawDocs;
+  if (!fetchFirestoreCollectionDocs(FIRESTORE_STUDENTS, "AUTH-SYNC", rawDocs)) return false;
+  for (auto& raw : rawDocs) {
+    FirebaseJson docJson; docJson.setJsonData(raw);
+    String uid = extractFirestoreDocId(docJson);
+    FirebaseJsonData nd; docJson.get(nd, "fields/name/stringValue");
+    String name = nd.success ? nd.stringValue : ""; name.trim();
+    if (uid.length() > 0 && name.length() > 0) cloudList.push_back({uid, name, parseFirestoreActiveField(docJson)});
+  }
+  bool diff = (romList.size() != cloudList.size());
+  if (!diff) {
+    for (auto& c : cloudList) {
+      auto it = std::find_if(romList.begin(), romList.end(), [&](const RosterEntry& r) { return r.uid == c.uid; });
+      if (it == romList.end() || it->name != c.name || it->active != c.active) { diff = true; break; }
     }
   }
-
-  // 2. Fetch Firestore book_names collection on Core 0 with pagination support
-  std::vector<BookEntry> cloudList;
-  String pageToken = "";
-  bool fetchFailed = false;
-
-  fbdo.clear();
-
-  do {
-    if (WiFi.status() != WL_CONNECTED || !Firebase.ready()) {
-      firebaseReadyState = false;
-      fetchFailed = true;
-      break;
-    }
-    Serial.println(F("[BOOK-SYNC] Sending GET collection request to Firestore (book_names)..."));
-    bool getOk = Firebase.Firestore.listDocuments(&fbdo, FIREBASE_PROJECT_ID, "", FIRESTORE_BOOKS, 20, pageToken.c_str(), "", "", false);
-    int httpCode = fbdo.httpCode();
-    String payload = "";
-    String errorReason = "";
-
-    if (getOk && httpCode == 200) {
-      payload = fbdo.payload();
-      Serial.print(F("[BOOK-SYNC] Received collection response (HTTP 200). Size: "));
-      Serial.print(payload.length());
-      Serial.println(F(" bytes. Parsing page data..."));
-    } else {
-      errorReason = fbdo.errorReason();
-      Serial.print(F("[BOOK-SYNC] Failed to fetch documents from Firestore. HTTP: "));
-      Serial.print(httpCode);
-      Serial.print(F(" | Error: "));
-      Serial.println(errorReason);
-      fbdo.clear();
-      vTaskDelay(pdMS_TO_TICKS(1000));
-      fetchFailed = true;
-      break;
-    }
-
-    FirebaseJson json;
-    json.setJsonData(payload);
-    fbdo.clear();
-    payload = "";
-
-    // Extract nextPageToken if present
-    FirebaseJsonData nextTokenData;
-    if (json.get(nextTokenData, "nextPageToken") && nextTokenData.success) {
-      pageToken = nextTokenData.stringValue;
-      pageToken.trim();
-    } else {
-      pageToken = "";
-    }
-
-    FirebaseJsonData docsData;
-    json.get(docsData, "documents");
-
-    if (docsData.success && docsData.type == "array") {
-      FirebaseJsonArray arr;
-      docsData.getArray(arr);
-      size_t numDocs = arr.size();
-
-      for (size_t i = 0; i < numDocs; i++) {
-        FirebaseJsonData itemData;
-        arr.get(itemData, i);
-        if (itemData.success) {
-          FirebaseJson docJson;
-          itemData.getJSON(docJson);
-
-          FirebaseJsonData resNameData, titleData, nameData;
-          docJson.get(resNameData, "name");
-
-          String bookTitle = "";
-          if (docJson.get(titleData, "fields/title/stringValue") && titleData.success) {
-            bookTitle = titleData.stringValue;
-          } else if (docJson.get(nameData, "fields/name/stringValue") && nameData.success) {
-            bookTitle = nameData.stringValue;
-          }
-          bookTitle.trim();
-
-          static const char* const shelfFieldNames[] = {"shelf"};
-          static const char* const rackFieldNames[]  = {"rack"};
-          static const char* const slotFieldNames[]  = {"slot", "switch"};
-          bool shelfFound = false;
-          bool rackFound  = false;
-          bool slotFound  = false;
-          uint8_t shelf = parseFirestoreIntField(docJson, shelfFieldNames, 1, 1, shelfFound);
-          uint8_t rack  = parseFirestoreIntField(docJson, rackFieldNames, 1, 1, rackFound);
-          uint8_t slot  = parseFirestoreIntField(docJson, slotFieldNames, 2, 0, slotFound);
-
-          // Active parsing
-          bool isActive = true;
-          FirebaseJsonData bVal, sVal, iVal, rawActive;
-          if (docJson.get(bVal, "fields/active/booleanValue") && bVal.success) {
-            String bStr = bVal.stringValue;
-            bStr.trim();
-            bStr.toLowerCase();
-            if (bStr == "false" || bStr == "0") {
-              isActive = false;
-            } else {
-              isActive = bVal.boolValue;
-            }
-          } else if (docJson.get(sVal, "fields/active/stringValue") && sVal.success) {
-            String s = sVal.stringValue;
-            s.trim();
-            s.toLowerCase();
-            isActive = (s == "true" || s == "1");
-          } else if (docJson.get(iVal, "fields/active/integerValue") && iVal.success) {
-            isActive = (iVal.intValue != 0);
-          } else if (docJson.get(rawActive, "fields/active") && rawActive.success) {
-            String raw = rawActive.stringValue;
-            raw.trim();
-            raw.toLowerCase();
-            if (raw == "false" || raw == "0" || raw.indexOf("false") >= 0) {
-              isActive = false;
-            }
-          }
-
-          if (resNameData.success) {
-            String fullPath = resNameData.stringValue;
-            int lastSlash = fullPath.lastIndexOf('/');
-            String uid = (lastSlash >= 0) ? fullPath.substring(lastSlash + 1) : fullPath;
-            uid.trim();
-            uid.toUpperCase();
-
-            if (uid.length() > 0 && bookTitle.length() > 0) {
-              if (!shelfFound || !rackFound) {
-                Serial.print(F("[BOOK-SYNC] WARN: Book UID "));
-                Serial.print(uid);
-                Serial.println(F(" is missing integer 'shelf' or 'rack' in Firestore; defaulting missing field to 1."));
-              }
-              BookEntry e;
-              e.uid = uid;
-              e.title = bookTitle;
-              e.shelf = shelf;
-              e.rack = rack;
-              e.slot = slot;
-              e.active = isActive;
-              cloudList.push_back(e);
-            }
-          }
-        }
-      }
-    }
-  } while (pageToken.length() > 0);
-
-  if (fetchFailed) {
-    return false;
-  }
-
-  // 3. Compare romList with cloudList
-  bool diff = false;
-  if (romList.size() != cloudList.size()) {
-    diff = true;
-    Serial.print(F("[BOOK-SYNC] Difference: Book count changed (ROM: "));
-    Serial.print(romList.size());
-    Serial.print(F(", Cloud: "));
-    Serial.print(cloudList.size());
-    Serial.println(F(")"));
-  } else {
-    for (size_t c = 0; c < cloudList.size(); c++) {
-      bool found = false;
-      for (size_t r = 0; r < romList.size(); r++) {
-        if (cloudList[c].uid == romList[r].uid) {
-          found = true;
-          if (cloudList[c].title != romList[r].title) {
-            diff = true;
-            Serial.print(F("[BOOK-SYNC] Difference: Book title changed for UID "));
-            Serial.print(cloudList[c].uid);
-            Serial.print(F(" (\""));
-            Serial.print(romList[r].title);
-            Serial.print(F("\" -> \""));
-            Serial.print(cloudList[c].title);
-            Serial.println(F("\")"));
-          }
-          if (cloudList[c].shelf != romList[r].shelf) {
-            diff = true;
-            Serial.print(F("[BOOK-SYNC] Difference: Shelf location changed for UID "));
-            Serial.print(cloudList[c].uid);
-            Serial.print(F(" ("));
-            Serial.print(romList[r].shelf);
-            Serial.print(F(" -> "));
-            Serial.print(cloudList[c].shelf);
-            Serial.println(F(")"));
-          }
-          if (cloudList[c].rack != romList[r].rack) {
-            diff = true;
-            Serial.print(F("[BOOK-SYNC] Difference: Rack location changed for UID "));
-            Serial.print(cloudList[c].uid);
-            Serial.print(F(" ("));
-            Serial.print(romList[r].rack);
-            Serial.print(F(" -> "));
-            Serial.print(cloudList[c].rack);
-            Serial.println(F(")"));
-          }
-          if (cloudList[c].slot != romList[r].slot) {
-            diff = true;
-            Serial.print(F("[BOOK-SYNC] Difference: Switch slot changed for UID "));
-            Serial.print(cloudList[c].uid);
-            Serial.print(F(" ("));
-            Serial.print(romList[r].slot);
-            Serial.print(F(" -> "));
-            Serial.print(cloudList[c].slot);
-            Serial.println(F(")"));
-          }
-          if (cloudList[c].active != romList[r].active) {
-            diff = true;
-            Serial.print(F("[BOOK-SYNC] Difference: Book active status changed for UID "));
-            Serial.print(cloudList[c].uid);
-            Serial.print(F(" ("));
-            Serial.print(romList[r].active ? F("active") : F("suspended"));
-            Serial.print(F(" -> "));
-            Serial.print(cloudList[c].active ? F("active") : F("suspended"));
-            Serial.println(F(")"));
-          }
-          break;
-        }
-      }
-      if (!found) {
-        diff = true;
-        Serial.print(F("[BOOK-SYNC] Difference: Book UID in cloud not found in ROM: "));
-        Serial.println(cloudList[c].uid);
-        break;
-      }
-      if (diff) break;
-    }
-  }
-
   if (diff) {
-    Serial.println(F("[BOOK-SYNC] Updating ROM book cache with fresh Firestore catalog..."));
+    Serial.printf("[AUTH-SYNC] Diff detected (ROM:%u -> Cloud:%u). Updating 'students'...\n", (unsigned)romList.size(), (unsigned)cloudList.size());
     xSemaphoreTake(nvsMutex, portMAX_DELAY);
-    bookPrefs.clear();
-    String newUids = "";
-    for (size_t i = 0; i < cloudList.size(); i++) {
-      String val = cloudList[i].title + "|" + String(cloudList[i].shelf) + "|" + String(cloudList[i].rack) + "|" + (cloudList[i].active ? "1" : "0") + "|" + String(cloudList[i].slot);
-      bookPrefs.putString(cloudList[i].uid.c_str(), val);
-      if (newUids.length() > 0) newUids += ",";
-      newUids += cloudList[i].uid;
-      Serial.print(F("[BOOK-SYNC] Cached: \""));
-      Serial.print(cloudList[i].title);
-      Serial.print(F("\" [UID: "));
-      Serial.print(cloudList[i].uid);
-      Serial.print(F(" | Shelf: "));
-      Serial.print(cloudList[i].shelf);
-      Serial.print(F(" | Rack: "));
-      Serial.print(cloudList[i].rack);
-      Serial.print(F(" | Active: "));
-      Serial.print(cloudList[i].active ? F("true") : F("false"));
-      Serial.println(F("]"));
+    studentPrefs.clear();
+    String idx = "";
+    for (auto& c : cloudList) {
+      studentPrefs.putString(c.uid.c_str(), c.name + "|" + (c.active ? "1" : "0"));
+      if (idx.length() > 0) idx += ",";
+      idx += c.uid;
+      Serial.printf("[AUTH-SYNC] Cached: \"%s\" [%s | Active:%s]\n", c.name.c_str(), c.uid.c_str(), c.active ? "true" : "false");
     }
-    bookPrefs.putString("__uids__", newUids);
+    studentPrefs.putString("__uids__", idx);
     xSemaphoreGive(nvsMutex);
-    Serial.print(F("[BOOK-SYNC] ROM book update complete. Total books cached: "));
-    Serial.println(cloudList.size());
-    refreshBookSwitchMappings();
-
-    if (!isBoot) {
-      outDiffDetected = true;
-      Serial.println(F("[BOOK-SYNC] Book catalog hot-reloaded in NVS (no reboot required)."));
-    }
+    if (!isBoot) { outDiffDetected = true; Serial.println(F("[AUTH-SYNC] Roster hot-reloaded in NVS.")); }
   } else {
-    Serial.println(F("[BOOK-SYNC] Periodic 20s check: ROM book cache and Firestore match perfectly. No changes."));
+    Serial.println(F("[AUTH-SYNC] ROM cache matches Firestore. No changes."));
   }
-
   return true;
 }
 
-// Boot-Time Book Catalog Synchronization entry point
-bool syncBooksFromCloud() {
-  bool unused = false;
-  return compareAndSyncBooks(true /* isBoot */, unused);
-}
+bool syncStudentsFromCloud() { bool unused = false; return compareAndSyncRoster(true, unused); }
 
-// Periodic (every alternate 20s cycle) & Boot-Time Switch Connections Sync with Diff Detection
-// Reads ROM "switches", then reads Firestore 'switches_connection'. Seeds defaults if Firestore is empty.
-bool compareAndSyncSwitches(bool isBoot, bool &outDiffDetected) {
+// Periodic (20s) & Boot-Time Book Catalog Sync ('book_names' -> NVS 'books')
+bool compareAndSyncBooks(bool isBoot, bool &outDiffDetected) {
   outDiffDetected = false;
-  if (WiFi.status() != WL_CONNECTED || !Firebase.ready()) {
-    return false;
+  if (WiFi.status() != WL_CONNECTED || !Firebase.ready()) return false;
+  struct BookEntry { String uid, title; uint8_t shelf, rack, slot; bool active; };
+  std::vector<BookEntry> romList, cloudList;
+  for (auto& uid : getAllROMBookUIDs()) {
+    BookRecord rec;
+    if (getBookFromROM(uid.c_str(), rec)) romList.push_back({uid, String(rec.title), rec.shelf, rec.rack, rec.slot, rec.active});
   }
-
-  Serial.println(F("[SWITCH-SYNC] Reading ROM switch cache & checking Firestore 'switches_connection'..."));
-
-  // 1. Read current ROM switch config list
-  std::vector<String> romIDs = getAllROMSwitchIDs();
-  std::vector<SwitchConfigEntry> romList;
-  for (size_t i = 0; i < romIDs.size(); i++) {
-    SwitchConfigEntry e;
-    if (getSwitchFromROM(romIDs[i].c_str(), e)) {
-      romList.push_back(e);
-    }
+  std::vector<String> rawDocs;
+  if (!fetchFirestoreCollectionDocs(FIRESTORE_BOOKS, "BOOK-SYNC", rawDocs)) return false;
+  static const char* const shelfN[] = {"shelf"};
+  static const char* const rackN[]  = {"rack"};
+  static const char* const slotN[]  = {"slot", "switch"};
+  for (auto& raw : rawDocs) {
+    FirebaseJson docJson; docJson.setJsonData(raw);
+    String uid = extractFirestoreDocId(docJson);
+    FirebaseJsonData td, nd;
+    String title = (docJson.get(td, "fields/title/stringValue") && td.success) ? td.stringValue :
+                   ((docJson.get(nd, "fields/name/stringValue") && nd.success) ? nd.stringValue : "");
+    title.trim();
+    if (uid.length() == 0 || title.length() == 0) continue;
+    bool sf = false, rf = false, slf = false;
+    uint8_t shelf = parseFirestoreIntField(docJson, shelfN, 1, 1, sf);
+    uint8_t rack  = parseFirestoreIntField(docJson, rackN, 1, 1, rf);
+    uint8_t slot  = parseFirestoreIntField(docJson, slotN, 2, 0, slf);
+    if (!sf || !rf) Serial.printf("[BOOK-SYNC] WARN: Book %s missing shelf/rack; defaulting to 1.\n", uid.c_str());
+    cloudList.push_back({uid, title, shelf, rack, slot, parseFirestoreActiveField(docJson)});
   }
-
-  // 2. Fetch Firestore 'switches_connection' collection with pagination support
-  std::vector<SwitchConfigEntry> cloudList;
-  String pageToken = "";
-  bool fetchFailed = false;
-
-  fbdo.clear();
-
-  do {
-    if (WiFi.status() != WL_CONNECTED || !Firebase.ready()) {
-      firebaseReadyState = false;
-      fetchFailed = true;
-      break;
-    }
-    Serial.println(F("[SWITCH-SYNC] Sending GET collection request to Firestore (switches_connection)..."));
-    bool getOk = Firebase.Firestore.listDocuments(&fbdo, FIREBASE_PROJECT_ID, "", FIRESTORE_SWITCHES, 20, pageToken.c_str(), "", "", false);
-    int httpCode = fbdo.httpCode();
-    String payload = "";
-    String errorReason = "";
-
-    if (getOk && httpCode == 200) {
-      payload = fbdo.payload();
-      Serial.print(F("[SWITCH-SYNC] Received collection response (HTTP 200). Size: "));
-      Serial.print(payload.length());
-      Serial.println(F(" bytes. Parsing page data..."));
-    } else {
-      errorReason = fbdo.errorReason();
-      Serial.print(F("[SWITCH-SYNC] Failed to fetch documents from Firestore. HTTP: "));
-      Serial.print(httpCode);
-      Serial.print(F(" | Error: "));
-      Serial.println(errorReason);
-      fbdo.clear();
-      vTaskDelay(pdMS_TO_TICKS(1000));
-      fetchFailed = true;
-      break;
-    }
-
-    FirebaseJson json;
-    json.setJsonData(payload);
-    fbdo.clear();
-    payload = "";
-
-    FirebaseJsonData nextTokenData;
-    if (json.get(nextTokenData, "nextPageToken") && nextTokenData.success) {
-      pageToken = nextTokenData.stringValue;
-      pageToken.trim();
-    } else {
-      pageToken = "";
-    }
-
-    FirebaseJsonData docsData;
-    json.get(docsData, "documents");
-
-    if (docsData.success && docsData.type == "array") {
-      FirebaseJsonArray arr;
-      docsData.getArray(arr);
-      size_t numDocs = arr.size();
-
-      for (size_t i = 0; i < numDocs; i++) {
-        FirebaseJsonData itemData;
-        arr.get(itemData, i);
-        if (!itemData.success) continue;
-
-        FirebaseJson docJson;
-        itemData.getJSON(docJson);
-
-        FirebaseJsonData resNameData;
-        if (!docJson.get(resNameData, "name") || !resNameData.success) continue;
-
-        String fullPath = resNameData.stringValue;
-        int lastSlash = fullPath.lastIndexOf('/');
-        String docId = (lastSlash >= 0) ? fullPath.substring(lastSlash + 1) : fullPath;
-        docId.trim();
-        docId.toUpperCase();
-        if (docId.length() == 0) continue;
-
-        // Parse numeric switch ID from 'id' field or trailing digits of docId (e.g. "SW12" -> 12)
-        static const char* const idNames[]    = {"id", "switchId"};
-        static const char* const pinNames[]   = {"pin", "gpio"};
-        static const char* const shelfNames[] = {"shelf"};
-        static const char* const rackNames[]  = {"rack"};
-        static const char* const slotNames[]  = {"slot"};
-        bool idFound = false, pinFound = false, shelfFound = false, rackFound = false, slotFound = false;
-
-        uint8_t derivedId = 0;
-        for (size_t k = 0; k < docId.length(); k++) {
-          if (isdigit((unsigned char)docId[k])) {
-            derivedId = (uint8_t)docId.substring(k).toInt();
-            break;
-          }
-        }
-        uint8_t swId  = parseFirestoreIntField(docJson, idNames, 2, derivedId, idFound);
-        uint8_t pin   = parseFirestoreIntField(docJson, pinNames, 2, 255, pinFound);
-        uint8_t shelf = parseFirestoreIntField(docJson, shelfNames, 1, 1, shelfFound);
-        uint8_t rack  = parseFirestoreIntField(docJson, rackNames, 1, 1, rackFound);
-        uint8_t slot  = parseFirestoreIntField(docJson, slotNames, 1, 1, slotFound);
-
-        if (!pinFound || !isSafeEsp32SwitchPin(pin)) {
-          Serial.print(F("[SWITCH-SYNC] WARN: Skipping '"));
-          Serial.print(docId);
-          Serial.print(F("' — missing or unsafe GPIO "));
-          Serial.println(pin);
-          continue;
-        }
-
-        // Parse pull-up mode (auto-force false on input-only GPIOs 34, 35, 36, 39)
-        bool hasPullup = !(pin == 34 || pin == 35 || pin == 36 || pin == 39);
-        FirebaseJsonData puData;
-        if (docJson.get(puData, "fields/pullup/stringValue") && puData.success) {
-          String pu = puData.stringValue;
-          pu.trim();
-          pu.toUpperCase();
-          if (pu == "INPUT" || pu == "EXT" || pu == "EXT_10K" || pu == "EXTERNAL") {
-            hasPullup = false;
-          } else if (pu == "INPUT_PULLUP" || pu == "INTERNAL" || pu == "PULLUP") {
-            hasPullup = !(pin == 34 || pin == 35 || pin == 36 || pin == 39);
-          }
-        }
-
-        // Parse optional pinned Book UID
-        String bookUid = "";
-        FirebaseJsonData buData;
-        if (docJson.get(buData, "fields/bookUID/stringValue") && buData.success) {
-          bookUid = buData.stringValue;
-          bookUid.trim();
-          bookUid.toUpperCase();
-        }
-
-        // Parse active flag (defaults to true)
-        bool isActive = true;
-        FirebaseJsonData bVal, sVal, iVal, rawActive;
-        if (docJson.get(bVal, "fields/active/booleanValue") && bVal.success) {
-          String bStr = bVal.stringValue;
-          bStr.trim();
-          bStr.toLowerCase();
-          isActive = !(bStr == "false" || bStr == "0") && bVal.boolValue;
-        } else if (docJson.get(sVal, "fields/active/stringValue") && sVal.success) {
-          String s = sVal.stringValue;
-          s.trim();
-          s.toLowerCase();
-          isActive = (s == "true" || s == "1");
-        } else if (docJson.get(iVal, "fields/active/integerValue") && iVal.success) {
-          isActive = (iVal.intValue != 0);
-        } else if (docJson.get(rawActive, "fields/active") && rawActive.success) {
-          String raw = rawActive.stringValue;
-          raw.trim();
-          raw.toLowerCase();
-          if (raw == "false" || raw == "0" || raw.indexOf("false") >= 0) {
-            isActive = false;
-          }
-        }
-
-        SwitchConfigEntry e;
-        e.docId = docId;
-        e.id = (swId > 0) ? swId : (uint8_t)(cloudList.size() + 1);
-        e.pin = pin;
-        e.hasInternalPullup = hasPullup;
-        e.shelf = shelf;
-        e.rack = rack;
-        e.slot = slot;
-        e.bookUID = bookUid;
-        e.active = isActive;
-        cloudList.push_back(e);
+  bool diff = (romList.size() != cloudList.size());
+  if (!diff) {
+    for (auto& c : cloudList) {
+      auto it = std::find_if(romList.begin(), romList.end(), [&](const BookEntry& r) { return r.uid == c.uid; });
+      if (it == romList.end() || it->title != c.title || it->shelf != c.shelf || it->rack != c.rack || it->slot != c.slot || it->active != c.active) {
+        diff = true; break;
       }
     }
-  } while (pageToken.length() > 0);
-
-  if (fetchFailed) {
-    return false;
   }
+  if (diff) {
+    Serial.printf("[BOOK-SYNC] Diff detected (ROM:%u -> Cloud:%u). Updating 'books'...\n", (unsigned)romList.size(), (unsigned)cloudList.size());
+    xSemaphoreTake(nvsMutex, portMAX_DELAY);
+    bookPrefs.clear();
+    String idx = "";
+    for (auto& c : cloudList) {
+      bookPrefs.putString(c.uid.c_str(), c.title + "|" + String(c.shelf) + "|" + String(c.rack) + "|" + (c.active ? "1" : "0") + "|" + String(c.slot));
+      if (idx.length() > 0) idx += ",";
+      idx += c.uid;
+      Serial.printf("[BOOK-SYNC] Cached: \"%s\" [%s | S%u R%u Slot %u | Active:%s]\n", c.title.c_str(), c.uid.c_str(), c.shelf, c.rack, c.slot, c.active ? "true" : "false");
+    }
+    bookPrefs.putString("__uids__", idx);
+    xSemaphoreGive(nvsMutex);
+    refreshBookSwitchMappings();
+    if (!isBoot) { outDiffDetected = true; Serial.println(F("[BOOK-SYNC] Book catalog hot-reloaded in NVS.")); }
+  } else {
+    Serial.println(F("[BOOK-SYNC] ROM book cache matches Firestore. No changes."));
+  }
+  return true;
+}
 
-  // If Firestore 'switches_connection' has 0 documents, seed defaults from shelf_mapping.h
+bool syncBooksFromCloud() { bool unused = false; return compareAndSyncBooks(true, unused); }
+
+// Alternate 20s & Boot-Time Switch Connections Sync ('switches_connection' -> NVS 'switches')
+bool compareAndSyncSwitches(bool isBoot, bool &outDiffDetected) {
+  outDiffDetected = false;
+  if (WiFi.status() != WL_CONNECTED || !Firebase.ready()) return false;
+  std::vector<SwitchConfigEntry> romList, cloudList;
+  for (auto& id : getAllROMSwitchIDs()) {
+    SwitchConfigEntry e;
+    if (getSwitchFromROM(id.c_str(), e)) romList.push_back(e);
+  }
+  std::vector<String> rawDocs;
+  if (!fetchFirestoreCollectionDocs(FIRESTORE_SWITCHES, "SWITCH-SYNC", rawDocs)) return false;
+  static const char* const idN[] = {"id", "switchId"};
+  static const char* const pinN[] = {"pin", "gpio"};
+  static const char* const shN[] = {"shelf"}, *rkN[] = {"rack"}, *slN[] = {"slot"};
+  for (auto& raw : rawDocs) {
+    FirebaseJson docJson; docJson.setJsonData(raw);
+    String docId = extractFirestoreDocId(docJson);
+    if (docId.length() == 0) continue;
+    uint8_t derivedId = 0;
+    for (size_t k = 0; k < docId.length(); k++) {
+      if (isdigit((unsigned char)docId[k])) { derivedId = (uint8_t)docId.substring(k).toInt(); break; }
+    }
+    bool idf = false, pinf = false, sf = false, rf = false, slf = false;
+    uint8_t swId = parseFirestoreIntField(docJson, idN, 2, derivedId, idf);
+    uint8_t pin = parseFirestoreIntField(docJson, pinN, 2, 255, pinf);
+    uint8_t shelf = parseFirestoreIntField(docJson, shN, 1, 1, sf);
+    uint8_t rack = parseFirestoreIntField(docJson, rkN, 1, 1, rf);
+    uint8_t slot = parseFirestoreIntField(docJson, slN, 1, 1, slf);
+    if (!pinf || !isSafeEsp32SwitchPin(pin)) {
+      Serial.printf("[SWITCH-SYNC] WARN: Skipping '%s' — missing or unsafe GPIO %u\n", docId.c_str(), pin);
+      continue;
+    }
+    bool hasPullup = !isInputOnlyNoPullupPin(pin);
+    FirebaseJsonData puData, buData;
+    if (docJson.get(puData, "fields/pullup/stringValue") && puData.success) {
+      String pu = puData.stringValue; pu.trim(); pu.toUpperCase();
+      if (pu == "INPUT" || pu == "EXT" || pu == "EXT_10K" || pu == "EXTERNAL") hasPullup = false;
+      else if (pu == "INPUT_PULLUP" || pu == "INTERNAL" || pu == "PULLUP") hasPullup = !isInputOnlyNoPullupPin(pin);
+    }
+    String bookUid = (docJson.get(buData, "fields/bookUID/stringValue") && buData.success) ? buData.stringValue : "";
+    bookUid.trim(); bookUid.toUpperCase();
+    cloudList.push_back({docId, swId > 0 ? swId : (uint8_t)(cloudList.size() + 1), pin, hasPullup, shelf, rack, slot, bookUid, parseFirestoreActiveField(docJson)});
+  }
   if (cloudList.empty()) {
     seedDefaultSwitchesToCloud();
     cloudList = getDefaultSwitchEntries();
@@ -7108,97 +4581,40 @@ bool compareAndSyncSwitches(bool isBoot, bool &outDiffDetected) {
     }
     return true;
   }
-
   std::sort(cloudList.begin(), cloudList.end(), [](const SwitchConfigEntry& a, const SwitchConfigEntry& b) {
-    if (a.id != b.id) return a.id < b.id;
-    return a.docId < b.docId;
+    return a.id != b.id ? a.id < b.id : a.docId < b.docId;
   });
-
-  // 3. Compare romList with cloudList
-  bool diff = false;
-  if (romList.size() != cloudList.size()) {
-    diff = true;
-    Serial.print(F("[SWITCH-SYNC] Difference: Switch count changed (ROM: "));
-    Serial.print(romList.size());
-    Serial.print(F(", Cloud: "));
-    Serial.print(cloudList.size());
-    Serial.println(F(")"));
-  } else {
-    for (size_t c = 0; c < cloudList.size(); c++) {
-      bool found = false;
-      for (size_t r = 0; r < romList.size(); r++) {
-        if (cloudList[c].docId == romList[r].docId) {
-          found = true;
-          if (cloudList[c].id != romList[r].id ||
-              cloudList[c].pin != romList[r].pin ||
-              cloudList[c].hasInternalPullup != romList[r].hasInternalPullup ||
-              cloudList[c].shelf != romList[r].shelf ||
-              cloudList[c].rack != romList[r].rack ||
-              cloudList[c].slot != romList[r].slot ||
-              cloudList[c].bookUID != romList[r].bookUID ||
-              cloudList[c].active != romList[r].active) {
-            diff = true;
-            Serial.print(F("[SWITCH-SYNC] Difference detected for '"));
-            Serial.print(cloudList[c].docId);
-            Serial.println(F("'"));
-          }
-          break;
-        }
+  bool diff = (romList.size() != cloudList.size());
+  if (!diff) {
+    for (auto& c : cloudList) {
+      auto it = std::find_if(romList.begin(), romList.end(), [&](const SwitchConfigEntry& r) { return r.docId == c.docId; });
+      if (it == romList.end() || it->id != c.id || it->pin != c.pin || it->hasInternalPullup != c.hasInternalPullup ||
+          it->shelf != c.shelf || it->rack != c.rack || it->slot != c.slot || it->bookUID != c.bookUID || it->active != c.active) {
+        diff = true; break;
       }
-      if (!found) {
-        diff = true;
-        Serial.print(F("[SWITCH-SYNC] Difference: Switch ID in cloud not found in ROM: "));
-        Serial.println(cloudList[c].docId);
-        break;
-      }
-      if (diff) break;
     }
   }
-
   if (diff) {
-    Serial.println(F("[SWITCH-SYNC] Updating ROM switch cache with fresh Firestore 'switches_connection'..."));
+    Serial.printf("[SWITCH-SYNC] Diff detected (ROM:%u -> Cloud:%u). Updating 'switches'...\n", (unsigned)romList.size(), (unsigned)cloudList.size());
     xSemaphoreTake(nvsMutex, portMAX_DELAY);
     switchPrefs.clear();
-    String newIds = "";
-    for (size_t i = 0; i < cloudList.size(); i++) {
-      const SwitchConfigEntry& e = cloudList[i];
-      String val = String(e.id) + "|" + String(e.pin) + "|" + (e.hasInternalPullup ? "1" : "0") + "|" +
-                   String(e.shelf) + "|" + String(e.rack) + "|" + String(e.slot) + "|" +
-                   (e.active ? "1" : "0") + "|" + e.bookUID;
-      switchPrefs.putString(e.docId.c_str(), val);
-      if (newIds.length() > 0) newIds += ",";
-      newIds += e.docId;
-      Serial.print(F("[SWITCH-SYNC] Cached: "));
-      Serial.print(e.docId);
-      Serial.print(F(" [GPIO "));
-      Serial.print(e.pin);
-      Serial.print(e.hasInternalPullup ? F(" PULLUP") : F(" INPUT+10k"));
-      Serial.print(F(" | S"));
-      Serial.print(e.shelf);
-      Serial.print(F(" R"));
-      Serial.print(e.rack);
-      Serial.print(F(" Slot "));
-      Serial.print(e.slot);
-      Serial.print(F(" | Active: "));
-      Serial.print(e.active ? F("true") : F("false"));
-      Serial.println(F("]"));
+    String idx = "";
+    for (auto& e : cloudList) {
+      switchPrefs.putString(e.docId.c_str(), formatSwitchNVSValue(e));
+      if (idx.length() > 0) idx += ",";
+      idx += e.docId;
+      Serial.printf("[SWITCH-SYNC] Cached: %s [GPIO %u %s | S%u R%u Slot %u | Active:%s]\n",
+                    e.docId.c_str(), e.pin, e.hasInternalPullup ? "PULLUP" : "INPUT+10k",
+                    e.shelf, e.rack, e.slot, e.active ? "true" : "false");
     }
-    switchPrefs.putString("__uids__", newIds);
+    switchPrefs.putString("__uids__", idx);
     xSemaphoreGive(nvsMutex);
-
     applySwitchesFromList(cloudList);
     refreshBookSwitchMappings();
-    Serial.print(F("[SWITCH-SYNC] ROM switch update complete. Total switches cached: "));
-    Serial.println(cloudList.size());
-
-    if (!isBoot) {
-      outDiffDetected = true;
-      Serial.println(F("[SWITCH-SYNC] Switch connections hot-reloaded in NVS (no reboot required)."));
-    }
+    if (!isBoot) { outDiffDetected = true; Serial.println(F("[SWITCH-SYNC] Switch connections hot-reloaded in NVS.")); }
   } else {
-    Serial.println(F("[SWITCH-SYNC] Switch check: ROM cache and Firestore match perfectly. No changes."));
+    Serial.println(F("[SWITCH-SYNC] Switch check: ROM cache matches Firestore. No changes."));
   }
-
   return true;
 }
 

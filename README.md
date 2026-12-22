@@ -177,7 +177,7 @@ Shelf Sense 30pin esp/
 │   ├── secrets.h              # Local credentials (gitignored)
 │   └── shelf_mapping.h        # 12-slot (24 series switches) GPIO map & WS2812B zone config
 ├── src/
-│   └── main.cpp               # Main firmware adapted for 30-pin ESP32
+│   └── main.cpp               # Main firmware adapted for 30-pin ESP32 (refactored to 6,138 lines; shared NVS/Firestore/ROM helpers & compact PROGMEM web assets)
 ├── lib/
 └── test/
 ```
