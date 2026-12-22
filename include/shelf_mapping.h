@@ -77,6 +77,16 @@ const ShelfZone shelfZones[] = {
 };
 const size_t NUM_SHELF_ZONES = sizeof(shelfZones) / sizeof(shelfZones[0]);
 
+// Per-rack 15-LED cut-strip layout (centered: [margin 1] [Slot1: 3] [gap 2] [Slot2: 3] [gap 2] [Slot3: 3] [margin 1])
+// Non-target LEDs on the active 15-LED rack display a smooth breathing faint-white distance gradient.
+#define BOOK_SLOT_LED_COUNT   3   // 3 dedicated LEDs per book slot
+#define BOOK_SLOT_START_1     1   // Slot 1: zoneStart + 1..3
+#define BOOK_SLOT_START_2     6   // Slot 2: zoneStart + 6..8
+#define BOOK_SLOT_START_3     11  // Slot 3: zoneStart + 11..13
+#define GRADIENT_WHITE_MAX    18  // Faint white max raw 8-bit level adjacent to target book (0..255 driver scale)
+#define GRADIENT_WHITE_MIN    3   // Faint white min raw 8-bit level at far end of rack
+#define GRADIENT_CYCLE_MS     2400UL // Breathing gradient period (ms)
+
 // -----------------------------------------------------------------------------------------
 // 3. LIMIT SWITCH SLOT TABLE (Runtime table synced from Firestore 'switches_connection')
 // -----------------------------------------------------------------------------------------

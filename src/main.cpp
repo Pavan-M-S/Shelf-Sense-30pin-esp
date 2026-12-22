@@ -1637,10 +1637,13 @@ void showMessageWithScroll(const char* line1, const char* line2 = "", int defaul
 // WS2812B LED STRIP HELPERS
 // =========================================================================================
 
-// Red-channel calibration helper: scales Red to 75% so whites and mixed colors look balanced
+// Software brightness scaling (full 8-bit NeoPixel driver resolution for smooth faint gradients)
+// Scales Red to 75% and caps all channels to LED_STRIP_BRIGHTNESS/255.
 uint32_t stripColor(uint8_t r, uint8_t g, uint8_t b) {
-  uint8_t calibratedR = (uint8_t)(((uint16_t)r * 75) / 100);
-  return strip.Color(calibratedR, g, b);
+  uint8_t calibratedR = (uint8_t)(((uint32_t)r * 75U * LED_STRIP_BRIGHTNESS) / (100U * 255U));
+  uint8_t scaledG     = (uint8_t)(((uint32_t)g * LED_STRIP_BRIGHTNESS) / 255U);
+  uint8_t scaledB     = (uint8_t)(((uint32_t)b * LED_STRIP_BRIGHTNESS) / 255U);
+  return strip.Color(calibratedR, scaledG, scaledB);
 }
 
 // Turns off all 60 LEDs on the WS2812B strip
@@ -1693,6 +1696,51 @@ void highlightShelfZone(int zoneIndex, uint32_t color, bool clearOthers) {
     if (endIdx >= NUM_LEDS) endIdx = NUM_LEDS - 1;
     for (uint16_t i = startIdx; i <= endIdx; i++) {
       strip.setPixelColor(i, color);
+    }
+  }
+  strip.show();
+}
+
+// Returns relative LED start offset inside a 15-LED rack piece for book slot (1..3), or -1 if unmapped
+static int getSlotLedOffset(uint8_t slot) {
+  if (slot == 1) return BOOK_SLOT_START_1;
+  if (slot == 2) return BOOK_SLOT_START_2;
+  if (slot == 3) return BOOK_SLOT_START_3;
+  return -1;
+}
+
+// Highlights the target book's 3 LEDs solid with bookColor while rendering a smooth breathing
+// faint-white distance gradient on the remaining LEDs of that 15-LED rack (other 3 racks OFF).
+static void renderBookSlotWithGradient(int zoneIndex, uint8_t slot, uint32_t bookColor, unsigned long animMs) {
+  int offset = getSlotLedOffset(slot);
+  if (zoneIndex < 0 || zoneIndex >= (int)NUM_SHELF_ZONES || offset < 0) {
+    highlightShelfZone(zoneIndex, bookColor, true);
+    return;
+  }
+
+  strip.clear();
+  activeLedZone = zoneIndex;
+  uint16_t zStart = shelfZones[zoneIndex].startLed;
+  uint16_t zEnd   = shelfZones[zoneIndex].endLed;
+  if (zEnd >= NUM_LEDS) zEnd = NUM_LEDS - 1;
+
+  uint16_t slotStart = zStart + (uint16_t)offset;
+  uint16_t slotEnd   = slotStart + (uint16_t)(BOOK_SLOT_LED_COUNT - 1);
+  float phase = (float)(animMs % GRADIENT_CYCLE_MS) / (float)GRADIENT_CYCLE_MS;
+
+  for (uint16_t i = zStart; i <= zEnd; i++) {
+    if (i >= slotStart && i <= slotEnd) {
+      strip.setPixelColor(i, bookColor);
+    } else {
+      int dist = (i < slotStart) ? (int)(slotStart - i) : (int)(i - slotEnd);
+      int base = GRADIENT_WHITE_MAX - (dist - 1) * 2;
+      if (base < GRADIENT_WHITE_MIN) base = GRADIENT_WHITE_MIN;
+      // Gentle breathing wave shifting smoothly outward from the selected book slot
+      float wave = 0.55f + 0.45f * sinf((phase - (float)dist * 0.06f) * 2.0f * (float)PI);
+      int level = (int)((float)base * wave + 0.5f);
+      if (level < 2) level = 2;
+      if (level > 24) level = 24;
+      strip.setPixelColor(i, strip.Color((uint8_t)level, (uint8_t)level, (uint8_t)level));
     }
   }
   strip.show();
@@ -4990,17 +5038,8 @@ void handleBookScan(const char* uid) {
     sessionStartTime = 0;
     lastSessionSecondLogged = 0;
 
-    // Resolve target ShelfZone and highlight it in bright Green on the WS2812B LED strip
+    // Resolve target ShelfZone + book slot (1..3) for 3-LED book highlight + faint-white rack gradient
     int targetZoneIndex = findShelfZoneIndex(foundBook.shelf, foundBook.rack);
-    highlightShelfZone(targetZoneIndex, stripColor(0, 255, 0), true);
-    digitalWrite(GREEN_LED_PIN, HIGH);
-    Serial.print(F("[LED-STRIP] Highlighting Zone "));
-    Serial.print(targetZoneIndex + 1);
-    Serial.print(F(" (LEDs "));
-    Serial.print(shelfZones[targetZoneIndex].startLed);
-    Serial.print(F("-"));
-    Serial.print(shelfZones[targetZoneIndex].endLed);
-    Serial.println(F(") in GREEN"));
 
     // Resolve switch(es) for this book / (shelf, rack) from NVS + switches_connection
     size_t swCount = activeLimitSwitchCount;
@@ -5011,6 +5050,23 @@ void handleBookScan(const char* uid) {
     resolveReturnSwitches(uid, foundBook.shelf, foundBook.rack,
                           targetSwIndices, MAX_LIMIT_SWITCHES, targetSwCount, exactBookMatch);
     bool hasTargetSwitches = (targetSwCount > 0);
+
+    uint8_t targetSlot = 0;
+    if (exactBookMatch && targetSwCount > 0) {
+      portENTER_CRITICAL(&limitSwMux);
+      if (targetSwIndices[0] >= 0 && (size_t)targetSwIndices[0] < activeLimitSwitchCount) {
+        targetSlot = limitSwitches[targetSwIndices[0]].slot;
+      }
+      portEXIT_CRITICAL(&limitSwMux);
+    } else if (foundBook.slot >= 1 && foundBook.slot <= 3) {
+      targetSlot = foundBook.slot;
+    }
+
+    renderBookSlotWithGradient(targetZoneIndex, targetSlot, stripColor(0, 255, 0), 0);
+    digitalWrite(GREEN_LED_PIN, HIGH);
+    Serial.printf("[LED-STRIP] Highlighting Zone %d (LEDs %u-%u) | Book Slot %u (3 LEDs GREEN + faint white gradient)\n",
+                  targetZoneIndex + 1, shelfZones[targetZoneIndex].startLed,
+                  shelfZones[targetZoneIndex].endLed, (unsigned int)targetSlot);
 
     // Snapshot pre-scan states of all switches (before student places book, target switch is OFF/EMPTY)
     bool initialAllPresent[MAX_LIMIT_SWITCHES] = {false};
@@ -5065,6 +5121,7 @@ void handleBookScan(const char* uid) {
     // Wait up to BOOK_PLACEMENT_TIMEOUT_MS (18s) while guiding on LCD + non-blocking title scroll + clear placement prompt
     unsigned long waitStart = millis();
     unsigned long lastTitleScrollStepMs = waitStart;
+    unsigned long lastStripAnimMs = waitStart;
     size_t titleLen = strlen(foundBook.title);
     int totalScrollSteps = (titleLen > 16) ? ((int)titleLen - 16) : 0;
     int scrollSpeedMs = (titleLen > 45) ? 140 : ((titleLen > 25) ? 170 : 210);
@@ -5221,6 +5278,12 @@ void handleBookScan(const char* uid) {
         }
       }
 
+      // Non-blocking breathing faint-white gradient update (~22 FPS, <2ms frame)
+      if (nowMs - lastStripAnimMs >= 45UL) {
+        lastStripAnimMs = nowMs;
+        renderBookSlotWithGradient(targetZoneIndex, targetSlot, stripColor(0, 255, 0), nowMs - waitStart);
+      }
+
       delay(20);
     }
 
@@ -5296,7 +5359,7 @@ void handleBookScan(const char* uid) {
                         "RETURNED_SWITCH_ACTIVE",
                         okSwInfo);
 
-      highlightShelfZone(targetZoneIndex, stripColor(0, 255, 0), true);
+      renderBookSlotWithGradient(targetZoneIndex, targetSlot, stripColor(0, 255, 0), 0);
       showMessage("Book Returned!  ", "  Successful!   ");
       delay(25);
       indicateSuccess(2, 120);
@@ -5365,7 +5428,7 @@ void handleBookScan(const char* uid) {
       addDashboardLog("ERROR", "NOT_RETURNED", failNote);
 
       digitalWrite(GREEN_LED_PIN, LOW);
-      highlightShelfZone(targetZoneIndex, stripColor(255, 0, 0), true);
+      renderBookSlotWithGradient(targetZoneIndex, targetSlot, stripColor(255, 0, 0), 0);
 
       showMessage("Warning: Book   ", "Not Returned!   ");
       delay(25);
@@ -5595,7 +5658,7 @@ void runHardwareDiagnostics() {
   Serial.println(F("/255)..."));
 
   strip.begin();
-  strip.setBrightness(LED_STRIP_BRIGHTNESS);
+  strip.setBrightness(255); // Full 8-bit resolution; bright colors capped in stripColor() to LED_STRIP_BRIGHTNESS
   clearLedStrip();
 
   // Quick non-glaring startup sweep across all 60 LEDs
